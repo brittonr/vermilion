@@ -441,7 +441,10 @@ BINOP     ::= add | sub | mul | ediv | emod
   into branch trees over `isvariant` guards and `fieldof` projections.
   Generic datatypes and mutually recursive spec fns are supported
   (`examples/m3-generics`, `examples/m3-mutual-rec`); const-generic
-  *datatypes* still fail closed.
+  *datatypes* still fail closed. A datatype declaration is lowered in its
+  OWN type parameters, never under the substitution active at the site
+  that first mentions it: a call site cannot specialize the emitted
+  inductive to its own instantiation.
 - Fixed-size arrays `[T; N]` are their `Seq<T>` view (like `Vec`): the
   length is a type fact (`seqlen a = N`), indexing is `seqindex`, the
   array `View` is the identity, literals are pushes onto empty, and

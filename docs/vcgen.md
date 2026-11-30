@@ -433,7 +433,10 @@ A call proves each `requires` in the pre-call context (they do **not**
 accumulate as hypotheses among themselves), binds a fresh result symbol, then
 assumes the callee's `ensures`. Callee-contract substitution has already
 happened in the Rust lowering, so `requires`/`ensures` are closed
-propositions here.
+propositions here. The lowering has already added the provided body's
+`default_ensures` to that list exactly when the call runs the provided
+body (`is_trait_default`); an overriding impl or an abstract `Self`
+contributes the ordinary ensures alone.
 
 ```
 (CALL)   c = ⟨callee, [r₁…r_k], result?, [e₁…e_m]⟩
