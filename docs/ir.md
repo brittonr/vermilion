@@ -315,7 +315,8 @@ BINOP     ::= add | sub | mul | ediv | emod
   followed by the returned reference's future value, followed by the old
   suffix when one exists. Verus's SST closure supplies the result relation but
   not the inherited `Index`/`IndexMut` requirement, so the Rust adapter
-  reconstructs both together. Other `FnDef` closure contracts fail closed.
+  reconstructs both together. Other function items lower as predicate
+  symbols (see `call_ensures` below).
   `copy_from_slice` remains an ordinary contract call: its length requirement
   and final destination equality compose with the mutable range prophecy.
   This introduces no new IR node: it emits existing `(call …)`, `seqsubrange`,
@@ -439,7 +440,10 @@ BINOP     ::= add | sub | mul | ediv | emod
   into branch trees over `isvariant` guards and `fieldof` projections.
   Generic datatypes and mutually recursive spec fns are supported
   (`examples/m3-generics`, `examples/m3-mutual-rec`); const-generic
-  *datatypes* still fail closed.
+  *datatypes* still fail closed. A datatype declaration is lowered in its
+  OWN type parameters, never under the substitution active at the site
+  that first mentions it: a call site cannot specialize the emitted
+  inductive to its own instantiation.
 - Fixed-size arrays `[T; N]` are their `Seq<T>` view (like `Vec`): the
   length is a type fact (`seqlen a = N`), indexing is `seqindex`, the
   array `View` is the identity, literals are pushes onto empty, and
@@ -521,17 +525,38 @@ BINOP     ::= add | sub | mul | ediv | emod
 - Traits dispatch statically: impl spec fns are emitted under the impl's
   name and trait spec-fn calls resolve to the impl of their `Self` type
   (contract positions carry no resolution in the SST, so the lowering
-  matches type arguments against `TraitMethodImpl` declarations). Exec
+  matches type arguments against `TraitMethodImpl` declarations — by
+  equality, or as a pattern for an impl generic in its own parameters,
+  such as `impl<T> … for Option<T>` at `Option<u64>`). Exec
   trait-method calls verify against the trait declaration's contract —
   inherited `requires` proved at the call site, inherited `ensures`
   assumed, both instantiated at the call's type arguments; impls that
   redeclare contracts materialize the inherited clauses into their own
-  declarations, used directly. A unique monomorphic associated-type equation
+  declarations, used directly. The `default_ensures` of a method the trait
+  provides (`PartialOrd::gt`, `Ord::max`) are assumed too exactly when the
+  call runs the provided body (the SST call's `is_trait_default`), never
+  for an overriding impl or an abstract `Self`. A unique monomorphic
+  associated-type equation
   (for example `Index::Output = u64` for a concrete `StateArray` impl) is
   normalized on the Rust side before binder types enter this IR, so it needs no
   new type form or Lean axiom. Generic, unresolved, or ambiguous projections
   retain their SST projection and fail closed. Generic bounds and dynamic
   dispatch otherwise keep their existing behavior.
+- A spec fn whose body dispatches on one of its own type parameters has
+  no single definition generic in that parameter (the `Option<T>`
+  comparison spec applies `T`'s). It is emitted once per concrete
+  instantiation, as an ordinary `specfn` with no type parameters named
+  `<name>_at_<types>`, and its applications are `(apply …)` of that
+  instance. No new IR form; an application at a still-abstract type fails
+  closed, as do two instantiations whose names coincide.
+- `call_ensures(f, (a, …), r)` on a function item `f` needs no new
+  constructs: it lowers to `(and (applyfn (var "<f>_call_ensures_<n>") a …
+  r) <ensures of f at a …, r>)`, the symbol being a fresh `fnspec`-typed
+  universal binder of the enclosing function, one per (item, Rust type
+  arguments), and the second conjunct present where the item's contract
+  lowers. `call_requires` on a function item, and either predicate inside
+  a spec fn body, fail closed. The reasoning is in
+  [trust.md](trust.md#function-item-contract-predicates).
 - Verus's extensional equality (`ext_equal`; `=~=`, and the spec `==`
   that desugars to it on collection types) lowers to plain `eq` exactly
   where the Lean models are extensional: `Seq` (`List`), `Set`

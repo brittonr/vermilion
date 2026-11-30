@@ -68,6 +68,12 @@ and case-study reports before generalizing them to a whole crate.
 - traits with contracts (statically dispatched): trait spec fns, inherited
   requires/ensures proved at call sites and against impl bodies —
   [examples/m3-traits](../examples/m3-traits/README.md);
+- std traits through vstd's specifications: the comparison operators on
+  `Option<T>`, and methods a trait PROVIDES (`Ord::max`/`min`), whose
+  `default_ensures` are assumed exactly when the call runs the provided
+  body and never for an overriding impl; trait spec fns resolve through
+  implementations generic in their own parameters — differential cases
+  c248–c251 and c263–c265;
 - `&mut self` methods writing fields: record-update semantics through
   the prophecy contracts —
   [examples/m3-mut-fields](../examples/m3-mut-fields/README.md);
