@@ -123,8 +123,24 @@ def lemmas : List (String × List String) := [
   ("vstd::seq_lib::Seq::lemma_filter_len", ["Vermilion.Seq.len_filter_le"]),
   ("vstd::seq_lib::Seq::lemma_filter_contains",
     ["Vermilion.Seq.filter_contains"]),
+  ("vstd::seq_lib::Seq::lemma_filter_contains_rev",
+    ["Vermilion.Seq.filter_contains_rev"]),
   ("vstd::seq_lib::Seq::filter_distributes_over_add",
     ["Vermilion.Seq.filter_add"]),
+  -- Opt-in in vstd (`group_seq_extra`), never in the default group.
+  ("vstd::seq_lib::Seq::lemma_filter_push",
+    ["Vermilion.Seq.filter_push"]),
+  ("vstd::seq_lib::Seq::lemma_filter_len_push",
+    ["Vermilion.Seq.len_filter_push"]),
+  -- Only the filter facts this mirror proves are listed. Broadcasting the
+  -- individual generic lemmas lowers to their quantified vstd facts (a
+  -- free element type plus `iteP` over an arbitrary predicate), not to
+  -- these hints; the group is the scoped hint channel. The group lives in
+  -- the anonymous `impl<A> Seq<A>` block, so the adapter's canonical path
+  -- names that impl (`impl&%0`), not the source path `Seq::group_seq_extra`.
+  ("vstd::seq_lib::impl&%0::group_seq_extra",
+    ["Vermilion.Seq.filter_contains_rev", "Vermilion.Seq.filter_push",
+     "Vermilion.Seq.len_filter_push"]),
   ("vstd::seq_lib::group_filter_ensures",
     ["Vermilion.Seq.len_filter_le", "Vermilion.Seq.filter_contains"])
 ]
