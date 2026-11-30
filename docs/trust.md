@@ -497,13 +497,13 @@ docs/reports/target-projects.md); four distinct trust surfaces:
   the result's type-range facts are preserved as assumes; determinism is
   given by the equation's shape. Same folding powers pure while-condition
   setups (short-circuit `&&` over functional calls).
-- **`<Vec<T> as Clone>::clone`, machine-int/bool `T` only**: synthesized
+- **`<Vec<T> as Clone>::clone`, machine-int/bool `T`**: synthesized
   contract `result@ == vec@`. vstd's real spec says `cloned::<T>`
-  pointwise (via the higher-order `call_ensures` encoding) plus an
-  extensionality bridge; for these `T` vstd's own clone specs `returns`
-  the value, so `cloned` collapses to equality and the synthesized
-  contract is equivalent. Other element types fail closed at the
-  `cloned` predicate (with its span).
+  pointwise plus an extensionality bridge; for these `T` vstd's own clone
+  specs `returns` the value, so `cloned` collapses to equality and the
+  synthesized contract is equivalent. Other element types take vstd's
+  contract as written, with `cloned` lowered as a function-item predicate
+  (see [Function-item contract predicates](#function-item-contract-predicates)).
 - **Guards:** c129/c130 (split_off subranges, wrong-subrange negative),
   c131/c132 (to_multiset congruence, push-changes-multiset negative);
   `case-studies/merge-sort` verified end to end (31 automatic + 9
@@ -678,6 +678,58 @@ checked against the inherited `ensures`.
 - **Guards:** c83 (caller violating an inherited requires must fail both
   sides — this obligation was *missing* before 2026-07-13) and c84 (an
   impl violating the trait ensures must fail both sides).
+
+## Function-item contract predicates
+
+`call_ensures(f, (a, …), r)` with `f` a named function — vstd's
+`cloned(a, b)` is `call_ensures(T::clone, (&a,), b) || a == b`, and
+`strictly_cloned(a, b)` is the first disjunct — is uninterpreted in
+Verus, with one axiom per item and in one direction:
+`call_ensures(f, args, ret) ==> <ensures of f>`. For a trait method that
+is the declaration's ensures and those of the implementation the Rust
+type arguments select.
+
+- **Encoding.** An occurrence lowers to `symbol(a, …, r) ∧ ensures[a, …,
+  r]`. Under the axiom the predicate is equivalent to that conjunction, so
+  the rewrite is valid in every position, hypothesis or goal. The symbol
+  is a fresh predicate among the enclosing function's universal binders,
+  one per (item, Rust type arguments): the obligation holds for every
+  interpretation, Verus's included. Where the item's contract does not
+  lower, the conjunct is left out, which only knows less.
+- **The key is the Rust type, not its Lean model.** `u8::clone` and
+  `u16::clone` both relate `Int`s and are different predicates; sharing a
+  symbol would let one item's ensures be concluded from the other's
+  predicate.
+- **`cloned`/`strictly_cloned` are lowered as their bodies** at the type
+  the application names. This is the hybrid boundary: the vstd wrapper is
+  definitional (structural), while the `call_ensures` atom inside stays
+  uninterpreted except for the contract conjunction above. A definition
+  generic in `T` cannot say "the clone of whichever type `T` is".
+  `hide`/`reveal` of either is refused, as are the predicate inside any
+  other spec-function body and `call_requires` on a function item.
+- **Trait method instantiation.** The implementation is the unique
+  `TraitMethodImpl` matching the item's Rust type arguments — by equality,
+  or by first-order pattern matching when the impl is generic in its own
+  parameters (`impl<T> Clone for Option<T>` at `Option<u64>`). An
+  implementation that declares its own ensures contributes them to the
+  conjunction; an override is never assumed to agree with the declaration,
+  and an item with no lowerable contract keeps the bare symbol.
+- **Derived `Clone`.** Nothing is assumed about a derived clone's result
+  beyond what the exported contract says. A non-`Copy` derived clone has
+  no ensures of its own, so `cloned` at that type is the bare symbol plus
+  the reflexive `a == b` disjunct: a postcondition claiming the result
+  equals the original is **not** proved, exactly as Verus does not prove
+  it. The one structural case is Verus's automatic derive for a `Copy`
+  type, whose `*self` body carries `ensures ret == self`; that equality
+  is the impl's contract, not a blanket clone-equals-original rule.
+- **Not modeled.** The fact Verus assumes after a call, that the call's
+  own result satisfies `call_ensures` of the callee (tracked upstream as
+  #41), and a proof that a struct rebuilt from cloned fields equals the
+  original (upstream #46). Both are incompleteness only: the obligation
+  is rejected, nothing false is proved.
+- **Guards:** c257–c259 (upstream's derived-Clone and false-ensures
+  cases), c270/c271 (nested derived `Clone` over `Option`, and a `Vec`
+  field), and c272/c275 (the `Copy`-derive equality and its negative).
 
 ## What keeps this honest
 

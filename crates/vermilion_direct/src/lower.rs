@@ -425,6 +425,16 @@ pub struct SpecRegistry {
     /// universal binders. Sound for every interpretation — in particular
     /// every impl (Verus's dictionary semantics).
     trait_fn_symbols: std::cell::RefCell<Vec<((vir::ast::Fun, String), (String, Ty))>>,
+    /// Contract predicates of function ITEMS (`call_ensures(f, args, ret)`
+    /// with `f` a named function: `T::clone` in vstd's `cloned`):
+    /// per (function, instantiated type args), a fresh predicate symbol that
+    /// joins the enclosing function's universal binders, like
+    /// `trait_fn_symbols`. See `lower_fn_item_ensures`.
+    fn_item_preds: std::cell::RefCell<Vec<((vir::ast::Fun, String), (String, Ty))>>,
+    /// Function items whose `ensures` is being conjoined to an occurrence
+    /// of their predicate: a contract that mentions its own item gets the
+    /// bare symbol there instead of recursing.
+    fn_items_in_flight: std::cell::RefCell<Vec<(vir::ast::Fun, String)>>,
 
     /// The current function's own parameters: `old(x)` (`VarAt::Pre`) on
     /// one of these is the ENTRY value (the parameter binder), never the
@@ -450,6 +460,8 @@ impl SpecRegistry {
             mut_aliases: std::cell::RefCell::new(HashMap::new()),
             closure_preds: std::cell::RefCell::new(HashMap::new()),
             trait_fn_symbols: std::cell::RefCell::new(Vec::new()),
+            fn_item_preds: std::cell::RefCell::new(Vec::new()),
+            fn_items_in_flight: std::cell::RefCell::new(Vec::new()),
             current_params: std::cell::RefCell::new(Vec::new()),
             in_postcondition: std::cell::Cell::new(false),
         }
@@ -1210,6 +1222,98 @@ fn resolve_trait_method(
     None
 }
 
+/// Static resolution of trait method `fun` at `typs` through an
+/// implementation generic in its own type parameters (`impl<T> Tr for
+/// Option<T>` at `Option<u64>`): the one `TraitMethodImpl` whose trait type
+/// arguments match `typs` as a pattern, with the implementation's type
+/// arguments that make them equal. `None` when no implementation or more
+/// than one matches, or some implementation parameter stays undetermined.
+fn resolve_trait_method_generic(
+    ctx: ExpCtx<'_>,
+    fun: &vir::ast::Fun,
+    typs: &[Typ],
+) -> Option<(vir::ast::Fun, Vec<Typ>)> {
+    let actual: Vec<Typ> = typs.iter().map(|typ| resolve_typ(ctx, typ)).collect();
+    let mut found = None;
+    for (name, declaration) in ctx.declarations.iter() {
+        let vir::ast::FunctionKind::TraitMethodImpl {
+            method,
+            trait_typ_args,
+            ..
+        } = &declaration.x.kind
+        else {
+            continue;
+        };
+        if method != fun || trait_typ_args.len() > actual.len() {
+            continue;
+        }
+        let params = &declaration.x.typ_params;
+        let mut bindings: HashMap<vir::ast::Ident, Typ> = HashMap::new();
+        if !trait_typ_args
+            .iter()
+            .zip(actual.iter())
+            .all(|(pattern, typ)| match_typ(pattern, typ, params, &mut bindings))
+        {
+            continue;
+        }
+        let Some(arguments) = params
+            .iter()
+            .map(|param| bindings.get(param).cloned())
+            .collect::<Option<Vec<Typ>>>()
+        else {
+            continue;
+        };
+        if found.is_some() {
+            return None;
+        }
+        found = Some((name.clone(), arguments));
+    }
+    found
+}
+
+/// First-order matching of the type pattern `pattern`, whose variables are
+/// `params`, against the type `actual`. Only shapes compared structurally
+/// here can bind a variable; everything else must be equal as it stands.
+fn match_typ(
+    pattern: &Typ,
+    actual: &Typ,
+    params: &[vir::ast::Ident],
+    bindings: &mut HashMap<vir::ast::Ident, Typ>,
+) -> bool {
+    match (&**pattern, &**actual) {
+        (TypX::TypParam(param), _) if params.contains(param) => match bindings.get(param) {
+            Some(bound) => vir::ast_util::types_equal(bound, actual),
+            None => {
+                bindings.insert(param.clone(), actual.clone());
+                true
+            }
+        },
+        (TypX::Datatype(pattern_dt, pattern_args, _), TypX::Datatype(dt, args, _)) => {
+            pattern_dt == dt
+                && pattern_args.len() == args.len()
+                && pattern_args
+                    .iter()
+                    .zip(args.iter())
+                    .all(|(pattern, actual)| match_typ(pattern, actual, params, bindings))
+        }
+        (TypX::Primitive(pattern_kind, pattern_args), TypX::Primitive(kind, args)) => {
+            pattern_kind == kind
+                && pattern_args.len() == args.len()
+                && pattern_args
+                    .iter()
+                    .zip(args.iter())
+                    .all(|(pattern, actual)| match_typ(pattern, actual, params, bindings))
+        }
+        (
+            TypX::Decorate(pattern_decoration, _, pattern_inner),
+            TypX::Decorate(decoration, _, inner),
+        ) => {
+            pattern_decoration == decoration && match_typ(pattern_inner, inner, params, bindings)
+        }
+        _ => vir::ast_util::types_equal(pattern, actual),
+    }
+}
+
 /// The anonymous-closure datatype path in a `ClosureReq`/`ClosureEns`
 /// application's type arguments (`[closure type, argument tuple type]`).
 fn closure_type_path(ctx: ExpCtx<'_>, typs: &[Typ]) -> Option<vir::ast::Path> {
@@ -1450,6 +1554,228 @@ fn lower_slice_range_ensures(
             Expr::binary(BinOp::Eq, slice_future, rebuilt),
         ))
     })())
+}
+
+/// `call_ensures(f, (a, …), r)` where `f` is a function item (`T::clone`),
+/// not a closure.
+///
+/// Verus keeps the predicate uninterpreted and axiomatizes it per item in
+/// one direction, `call_ensures(f, args, ret) ==> <ensures of f>`
+/// (`vir::ast_simplify::add_fndef_axioms_to_function`): for a trait method,
+/// the declaration's `ensures` and those of the implementation its type
+/// arguments select. Under that axiom the predicate is equivalent to its
+/// conjunction with those `ensures`, wherever it occurs, so an occurrence
+/// lowers to `symbol(a, …, r) ∧ ensures[a, …, r]`. The symbol is a fresh
+/// predicate per (item, type arguments) among the enclosing function's
+/// universal binders — the obligation then holds for every interpretation,
+/// Verus's included. The consequence is conjoined where the item's contract
+/// lowers; where it does not (an implementation generic in its own
+/// parameters, a contract outside the fragment) the bare symbol remains,
+/// which only knows less.
+///
+/// The key is the Rust type arguments, never their Lean models: `u8::clone`
+/// and `u16::clone` are different predicates even though both relate `Int`s.
+fn lower_fn_item_ensures(
+    ctx: ExpCtx<'_>,
+    env: &Env,
+    typs: &[Typ],
+    raw_args: &[Exp],
+) -> Option<Result<Expr, String>> {
+    let fn_typ = resolve_typ(ctx, typs.first()?);
+    let TypX::FnDef(fun, fn_typs, _) = undecorate(&fn_typ) else {
+        return None;
+    };
+    Some((|| {
+        // A spec function is one Lean definition for all callers; it cannot
+        // mention a symbol bound by the function being checked.
+        if !ctx.registry.in_flight.borrow().is_empty() {
+            return Err(
+                "unsupported `call_ensures` on a function item inside a spec function body"
+                    .to_owned(),
+            );
+        }
+        let [_, tuple, result] = raw_args else {
+            return Err(format!(
+                "function-item `call_ensures` has {} arguments, expected 3",
+                raw_args.len()
+            ));
+        };
+        let ExpX::Ctor(vir::ast::Dt::Tuple(_), _, fields) = &tuple.x else {
+            return Err(
+                "unsupported function-item `call_ensures` whose arguments are not a tuple literal"
+                    .to_owned(),
+            );
+        };
+        let mut fields: Vec<_> = fields.iter().collect();
+        fields.sort_by_key(|field| field.name.parse::<usize>().unwrap_or(usize::MAX));
+        let mut arguments = Vec::new();
+        let mut parameter_tys = Vec::new();
+        for field in fields {
+            if matches!(undecorate(&resolve_typ(ctx, &field.a.typ)), TypX::MutRef(_)) {
+                return Err(
+                    "unsupported function-item `call_ensures` with a `&mut` argument".to_owned(),
+                );
+            }
+            parameter_tys.push(binder_type(ctx, &field.a.typ)?);
+            arguments.push(lower_exp(ctx, env, &field.a)?);
+        }
+        parameter_tys.push(binder_type(ctx, &result.typ)?);
+        let result = lower_exp(ctx, env, result)?;
+
+        let fn_typs: Vec<Typ> = fn_typs.iter().map(|typ| resolve_typ(ctx, typ)).collect();
+        let key = (fun.clone(), format!("{fn_typs:?}"));
+        let existing = ctx
+            .registry
+            .fn_item_preds
+            .borrow()
+            .iter()
+            .find(|(seen, _)| *seen == key)
+            .map(|(_, (name, _))| name.clone());
+        let name = match existing {
+            Some(name) => name,
+            None => {
+                let count = ctx.registry.fn_item_preds.borrow().len();
+                let name = format!("{}_call_ensures_{count}", fun_display_name(fun));
+                ctx.registry.fn_item_preds.borrow_mut().push((
+                    key.clone(),
+                    (name.clone(), Ty::Fn(parameter_tys, Box::new(Ty::Prop))),
+                ));
+                name
+            }
+        };
+        let mut applied = arguments.clone();
+        applied.push(result.clone());
+        let predicate = Expr::CallFn(Box::new(Expr::Var(name)), applied);
+
+        if ctx.registry.fn_items_in_flight.borrow().contains(&key) {
+            return Ok(predicate);
+        }
+        ctx.registry.fn_items_in_flight.borrow_mut().push(key);
+        let consequence = fn_item_consequence(ctx, fun, &fn_typs, &arguments, &result);
+        ctx.registry.fn_items_in_flight.borrow_mut().pop();
+        Ok(match consequence {
+            Some(consequence) => Expr::binary(BinOp::And, predicate, consequence),
+            None => predicate,
+        })
+    })())
+}
+
+/// What Verus's function-item axioms let `call_ensures(fun::<fn_typs>,
+/// arguments, result)` imply: the `ensures` of `fun` itself and, when `fun`
+/// is a trait method declaration, of the implementation `fn_typs` selects —
+/// instantiated at `arguments` and `result`. `None` when there is nothing
+/// to add or some clause does not lower: the caller keeps the bare symbol.
+fn fn_item_consequence(
+    ctx: ExpCtx<'_>,
+    fun: &vir::ast::Fun,
+    fn_typs: &[Typ],
+    arguments: &[Expr],
+    result: &Expr,
+) -> Option<Expr> {
+    let declared = ctx.declarations.get(fun)?;
+    let mut sources: Vec<(&FunctionSst, Vec<Typ>)> = vec![(declared, fn_typs.to_vec())];
+    if matches!(
+        declared.x.kind,
+        vir::ast::FunctionKind::TraitMethodDecl { .. }
+    ) {
+        let implementation = resolve_trait_method(ctx, fun, fn_typs)
+            .map(|implementation| (implementation, Vec::new()))
+            .or_else(|| resolve_trait_method_generic(ctx, fun, fn_typs));
+        if let Some((implementation, implementation_typs)) = implementation {
+            sources.push((&ctx.declarations[&implementation], implementation_typs));
+        }
+    }
+    let mut clauses = Vec::new();
+    for (source, source_typs) in sources {
+        let declaration = &source.x.decl;
+        if declaration.enss.0.is_empty() {
+            continue;
+        }
+        if source.x.typ_params.len() != source_typs.len()
+            || declaration.req_inv_pars.len() != arguments.len()
+        {
+            return None;
+        }
+        let typ_substs: HashMap<vir::ast::Ident, Typ> = source
+            .x
+            .typ_params
+            .iter()
+            .cloned()
+            .zip(source_typs.iter().cloned())
+            .collect();
+        let source_ctx = ExpCtx {
+            typ_substs: Some(&typ_substs),
+            ..ctx
+        };
+        let mut source_env = Env::new();
+        for (parameter, argument) in declaration.req_inv_pars.iter().zip(arguments.iter()) {
+            if matches!(
+                undecorate(&resolve_typ(source_ctx, &parameter.x.typ)),
+                TypX::MutRef(_)
+            ) {
+                return None;
+            }
+            source_env.insert(parameter.x.name.clone(), argument.clone());
+        }
+        if let Some(ret) = declaration.ens_pars.iter().nth(arguments.len()) {
+            source_env.insert(ret.x.name.clone(), result.clone());
+        }
+        for clause in declaration.enss.0.iter() {
+            clauses.push(lower_exp(source_ctx, &source_env, clause).ok()?);
+        }
+    }
+    clauses
+        .into_iter()
+        .reduce(|lhs, rhs| Expr::binary(BinOp::And, lhs, rhs))
+}
+
+/// Lower an application of the non-recursive spec function `fun` as its body
+/// at these type arguments and arguments, for the few vstd wrappers whose
+/// meaning depends on the type itself (see the `cloned` call site). Their
+/// visibility cannot be adjusted: `hide` or `reveal` of one registers its
+/// definition, which fails closed on the predicate inside.
+fn lower_spec_fn_body_at(
+    ctx: ExpCtx<'_>,
+    env: &Env,
+    fun: &vir::ast::Fun,
+    typs: &[Typ],
+    args: &[&Exp],
+) -> Result<Expr, String> {
+    let name = fun_display_name(fun);
+    let callee = ctx
+        .declarations
+        .get(fun)
+        .ok_or_else(|| format!("no SST declaration for vstd `{name}`"))?;
+    let spec = callee
+        .x
+        .axioms
+        .spec_axioms
+        .as_ref()
+        .ok_or_else(|| format!("vstd `{name}` has no body to lower"))?;
+    if matches!(callee.x.opaqueness, vir::ast::Opaqueness::Opaque)
+        || callee.x.typ_params.len() != typs.len()
+        || callee.x.pars.len() != args.len()
+    {
+        return Err(format!(
+            "vstd `{name}` no longer has the open shape its lowering relies on"
+        ));
+    }
+    let typ_substs: HashMap<vir::ast::Ident, Typ> = callee
+        .x
+        .typ_params
+        .iter()
+        .cloned()
+        .zip(typs.iter().map(|typ| resolve_typ(ctx, typ)))
+        .collect();
+    let mut body_env = Env::new();
+    for (parameter, argument) in callee.x.pars.iter().zip(args.iter()) {
+        body_env.insert(parameter.x.name.clone(), lower_exp(ctx, env, argument)?);
+    }
+    let body_ctx = ExpCtx {
+        typ_substs: Some(&typ_substs),
+        ..ctx
+    };
+    lower_exp(body_ctx, &body_env, &spec.body_exp)
 }
 
 /// Follow the `&mut` alias chain to the root borrow variable; identity for
@@ -1702,6 +2028,9 @@ fn names_reserved_below<'a>(
         taken.insert(name.clone());
     }
     for (_, (name, _)) in ctx.registry.trait_fn_symbols.borrow().iter() {
+        taken.insert(name.clone());
+    }
+    for (_, (name, _)) in ctx.registry.fn_item_preds.borrow().iter() {
         taken.insert(name.clone());
     }
     let mut stack: Vec<VarIdent> = bound.to_vec();
@@ -2357,11 +2686,13 @@ fn lower_exp_impl(ctx: ExpCtx<'_>, env: &Env, exp: &Exp) -> Result<Expr, String>
                 if let Some(lowered) = lower_slice_range_ensures(ctx, env, typs, raw_args) {
                     return lowered;
                 }
+                if let Some(lowered) = lower_fn_item_ensures(ctx, env, typs, raw_args) {
+                    return lowered;
+                }
             }
             let Some(closure_path) = closure_type_path(ctx, typs) else {
                 return Err(
-                    "unsupported closure contract predicate: the closure type argument is not \
-                     an anonymous closure datatype or a supported slice-range function item"
+                    "unsupported closure contract predicate: `call_requires` on a function item"
                         .to_owned(),
                 );
             };
@@ -2598,6 +2929,20 @@ fn lower_exp_impl(ctx: ExpCtx<'_>, env: &Env, exp: &Exp) -> Result<Expr, String>
                 (CrateId::Vstd, ["map" | "map_lib", _, _]) => "Map",
                 (CrateId::Vstd, ["multiset", _, _]) => "Multiset",
                 _ => {
+                    // vstd's `cloned`/`strictly_cloned` wrap
+                    // `call_ensures(T::clone, (&a,), b)`, a predicate on the
+                    // function item `T::clone`: what it says depends on
+                    // which type `T` is, and no single Lean definition
+                    // generic in `T` can say that. The application lowers to
+                    // the body at the type it names (`lower_fn_item_ensures`).
+                    if matches!(&fun.path.krate, CrateId::Vstd)
+                        && matches!(
+                            segments.as_slice(),
+                            ["pervasive", "cloned" | "strictly_cloned"]
+                        )
+                    {
+                        return lower_spec_fn_body_at(ctx, env, fun, typs, &args);
+                    }
                     // A user spec function: keep the application as an
                     // application and register its definition for emission
                     // (no inlining, no fuel — see plans/execution-plan.md).
@@ -6594,6 +6939,8 @@ fn function_view_impl(
     registry.mut_aliases.borrow_mut().clear();
     registry.closure_preds.borrow_mut().clear();
     registry.trait_fn_symbols.borrow_mut().clear();
+    registry.fn_item_preds.borrow_mut().clear();
+    registry.fn_items_in_flight.borrow_mut().clear();
     registry.in_postcondition.set(false);
     *registry.current_params.borrow_mut() = function
         .x
@@ -6710,6 +7057,9 @@ fn function_view_impl(
         }
     }
     for (_, (name, ty)) in ctx.registry.trait_fn_symbols.borrow().iter() {
+        binders.push(Binder::new(name.clone(), ty.clone()));
+    }
+    for (_, (name, ty)) in ctx.registry.fn_item_preds.borrow().iter() {
         binders.push(Binder::new(name.clone(), ty.clone()));
     }
     Ok(FunctionView {

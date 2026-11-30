@@ -343,9 +343,8 @@ BINOP     ::= add | sub | mul | ediv | emod
   fail closed. `<Vec<T> as
   Clone>::clone` for machine-int/bool `T` lowers with the synthesized
   contract `result == vec` (vstd's per-element `cloned::<T>` collapses to
-  equality for those `T`; the `call_ensures` FnDef encoding behind
-  `cloned` is an SMT artifact this boundary does not carry). Other
-  element types fail closed.
+  equality for those `T`). Other element types take vstd's contract as
+  written, with `cloned` lowered as a function-item predicate (below).
 - `bool` becomes `Prop`; `eq`/`ne` on bools are serialized as `iff`/`niff`.
   This erases the executable decision procedure Rust carries. When a rendered
   theorem uses such a proposition as an `iteP` guard and Lean cannot
@@ -521,7 +520,9 @@ BINOP     ::= add | sub | mul | ediv | emod
 - Traits dispatch statically: impl spec fns are emitted under the impl's
   name and trait spec-fn calls resolve to the impl of their `Self` type
   (contract positions carry no resolution in the SST, so the lowering
-  matches type arguments against `TraitMethodImpl` declarations). Exec
+  matches type arguments against `TraitMethodImpl` declarations — by
+  equality, or as a pattern for an impl generic in its own parameters,
+  such as `impl<T> … for Option<T>` at `Option<u64>`). Exec
   trait-method calls verify against the trait declaration's contract —
   inherited `requires` proved at the call site, inherited `ensures`
   assumed, both instantiated at the call's type arguments; impls that
@@ -532,6 +533,20 @@ BINOP     ::= add | sub | mul | ediv | emod
   new type form or Lean axiom. Generic, unresolved, or ambiguous projections
   retain their SST projection and fail closed. Generic bounds and dynamic
   dispatch otherwise keep their existing behavior.
+- `call_ensures(f, (a, …), r)` on a function item `f` needs no new
+  constructs: it lowers to `(and (applyfn (var "<f>_call_ensures_<n>") a …
+  r) <ensures of f at a …, r>)`, the symbol being a fresh `fnspec`-typed
+  universal binder of the enclosing function, one per (item, Rust type
+  arguments), and the second conjunct present where the item's contract
+  lowers. Trait method implementations are selected as above. vstd's
+  `cloned`/`strictly_cloned`, which wrap that predicate at `T::clone`,
+  lower as their bodies at the type the application names rather than as
+  `(apply …)` of a generic definition. `call_requires` on a function item,
+  and either predicate inside a spec fn body, fail closed. For derived
+  `Clone` this is exactly Verus's contract: a non-`Copy` derive contributes
+  no equality, while the automatic `Copy`-type derive's `ensures ret ==
+  self` is an ordinary impl clause. The reasoning is in
+  [trust.md](trust.md#function-item-contract-predicates).
 - Verus's extensional equality (`ext_equal`; `=~=`, and the spec `==`
   that desugars to it on collection types) lowers to plain `eq` exactly
   where the Lean models are extensional: `Seq` (`List`), `Set`

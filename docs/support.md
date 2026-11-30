@@ -68,6 +68,11 @@ and case-study reports before generalizing them to a whole crate.
 - traits with contracts (statically dispatched): trait spec fns, inherited
   requires/ensures proved at call sites and against impl bodies —
   [examples/m3-traits](../examples/m3-traits/README.md);
+- std traits through vstd's specifications: `#[derive(Clone)]` over
+  `Vec`, `Option` and nested derived fields. As in Verus, nothing is
+  known about the result of a non-`Copy` derived clone that is not a copy;
+  the automatic `Copy`-type derive carries `ensures ret == self` —
+  differential cases c257–c259, c270–c272 and c275;
 - `&mut self` methods writing fields: record-update semantics through
   the prophecy contracts —
   [examples/m3-mut-fields](../examples/m3-mut-fields/README.md);
