@@ -661,7 +661,12 @@ at the SAT level for free; arithmetic atoms are excluded (the arithmetic
 rungs own those) and the split is capped at 3 atoms. A `split_ifs_hyps`
 rung repeats the conditional split over HYPOTHESES, where `?`-chain and
 `checked_*` branch joins arrive as nested `iteP` facts about a call
-result. Ladder
+result; each branch is then closed by `simp_all`, and what that leaves by
+`omega` or `grind` — typically a variant test on the opaque result of a
+call or early return, which needs a case analysis simp does not make
+(this is what closes the `Option<T>` comparison obligations of c250,
+whose `partial_cmp_spec` instance arrives as an `iteP` chain in a
+hypothesis). Ladder
 rungs carry per-rung heartbeat budgets (`scalar_saturate` gets a larger
 bounded allowance; the trailing `smt` rung is uncapped). These proof-search
 details are droppable: they affect automatic closure, never the proposition
