@@ -72,6 +72,203 @@ of scope — vstd's own proof of `lemma_sorted_unique` uses Hilbert
 `choose`. -/
 opaque sortBy [Inhabited α] (s : Seq α) (leq : α → α → Prop) : Seq α
 
+/-- vstd `Seq::filter pred`: the elements satisfying `pred`, in order.
+
+vstd defines `filter` by recursion from the END of the sequence:
+
+```
+if self.len() == 0 {
+    self
+} else {
+    let subseq = self.drop_last().filter(pred);
+    if pred(self.last()) { subseq.push(self.last()) } else { subseq }
+}
+```
+
+and marks it `#[verifier::opaque]`, so Verus reasons about it only through
+lemmas unless the user reveals it. This model is `List.filter`, a fold from
+the FRONT. The two definitions agree exactly — not merely in length:
+`filter_push` below is the recursive step of that body for the nonempty
+sequence `s.drop_last().push(s.last) = s`, and `filter_dropLast` restates
+the body verbatim; with `filter_empty` those equations determine the same
+function on every sequence.
+
+Four lemmas are always in scope (`group_seq_lib_default`):
+`lemma_filter_len`, `lemma_filter_pred`, `lemma_filter_contains` and
+`filter_distributes_over_add`. They are the simp/grind facts below; the
+definition itself is neither, so the ladder sees `filter` exactly as far
+as an un-`reveal`ed Verus proof does. The reverse membership direction
+(`lemma_filter_contains_rev`) and the two push lemmas
+(`lemma_filter_push`, `lemma_filter_len_push`) live in vstd's opt-in
+`group_seq_extra`, so their mirrors carry no simp/grind attribute and are
+reached only through an explicit `broadcast use group_seq_extra`.
+
+Broadcasting an individual generic lemma (`broadcast use
+Seq::lemma_filter_push`) is not the route here: the adapter lowers a
+single-lemma broadcast to an assume of the lemma's quantified vstd fact,
+which for these lemmas carries a free element type and an `iteP` over an
+arbitrary predicate — Lean then needs a `Decidable (pred elem)` instance
+for a type variable. The group statement is the scoped hint channel. A
+single lemma can also be used through a concrete call at a monomorphic
+instantiation, which the adapter lowers to the instantiated vstd fact (no
+free predicate type); c273 uses the group for the push lemmas and such a
+call for `lemma_filter_contains_rev`.
+
+The model is `List.filter` with the predicate decided classically (a spec
+predicate is a `Prop`), hence `noncomputable`: the registry lists the path
+in `noncomputableSpecFns`, and definitions applying it are emitted
+`noncomputable` in turn.
+
+The rest of vstd's `Seq` filter surface is deliberately NOT mirrored by
+this fragment: `lemma_all_neg_filter_empty`, `lemma_filter_prepend`,
+`lemma_filter_eq_filter_alt`, `lemma_filter_monotone`,
+`lemma_filter_take_len`, and the `filter_map` family (`filter_map`,
+`lemma_filter_map_contains`, `lemma_filter_map_singleton`,
+`lemma_filter_map_take_succ`) together with `filter_alt`. They are true
+of this model and can be added with their own vstd paths; none is in the
+always-on group, so no obligation here relies on them. -/
+noncomputable def filter (s : Seq α) (p : α → Prop) : Seq α :=
+  List.filter (fun x => @decide (p x) (Classical.propDecidable _)) s
+
+/-- Membership in a filtered sequence, in `List` terms. -/
+private theorem mem_filter (s : Seq α) (p : α → Prop) (x : α) :
+    x ∈ (s.filter p : List α) ↔ x ∈ (s : List α) ∧ p x := by
+  simp [filter]
+
+/-- An in-range element is a member. -/
+private theorem index_mem [Inhabited α] (s : Seq α) (i : Int)
+    (low : 0 ≤ i) (high : i < s.len) : s.index i ∈ (s : List α) := by
+  have hb : i.toNat < s.length := by simp only [len] at high; omega
+  simp only [index, if_pos low, List.getD_eq_getElem s default hb]
+  exact List.getElem_mem hb
+
+/-- vstd `lemma_filter_len`: filtering cannot grow a sequence. -/
+@[simp] theorem len_filter_le (s : Seq α) (p : α → Prop) :
+    (s.filter p).len ≤ s.len := by
+  simp only [filter, len]
+  exact_mod_cast List.length_filter_le _ s
+
+grind_pattern len_filter_le => (s.filter p).len
+
+/-- vstd `lemma_filter_pred`: every kept element satisfies the predicate. -/
+theorem filter_pred [Inhabited α] (s : Seq α) (p : α → Prop) (i : Int)
+    (low : 0 ≤ i) (high : i < (s.filter p).len) : p ((s.filter p).index i) :=
+  ((mem_filter s p _).mp (index_mem (s.filter p) i low high)).2
+
+grind_pattern filter_pred => (s.filter p).index i
+
+/-- vstd `lemma_filter_contains`: every element satisfying the predicate
+is kept. -/
+theorem filter_contains [Inhabited α] (s : Seq α) (p : α → Prop) (i : Int)
+    (low : 0 ≤ i) (high : i < s.len) (holds : p (s.index i)) :
+    (s.filter p).contains (s.index i) := by
+  have member : s.index i ∈ (s.filter p : List α) :=
+    (mem_filter s p _).mpr ⟨index_mem s i low high, holds⟩
+  obtain ⟨n, hn, hval⟩ := List.mem_iff_getElem.mp member
+  refine ⟨(n : Int), ⟨Int.natCast_nonneg n, ?_⟩, ?_⟩
+  · simp only [len]; exact_mod_cast hn
+  · simp only [index, if_pos (Int.natCast_nonneg n), Int.toNat_natCast,
+      List.getD_eq_getElem _ default hn]
+    exact hval
+
+grind_pattern filter_contains => s.filter p, s.index i
+
+/-- vstd `lemma_filter_contains_rev`: a kept element was in the original
+sequence — the reverse direction of `filter_contains`. vstd states this
+as a separate broadcast lemma in the opt-in `group_seq_extra` (it is not
+one of `filter_lemma`'s three conjuncts). -/
+theorem filter_contains_rev [Inhabited α] (s : Seq α) (p : α → Prop)
+    (x : α) (h : (s.filter p).contains x) : s.contains x := by
+  obtain ⟨i, ⟨low, high⟩, hval⟩ := h
+  have hmem : x ∈ (s : List α) := by
+    rw [← hval]
+    exact ((mem_filter s p _).mp (index_mem (s.filter p) i low high)).1
+  obtain ⟨n, hn, hvaln⟩ := List.mem_iff_getElem.mp hmem
+  refine ⟨(n : Int), ⟨Int.natCast_nonneg n, ?_⟩, ?_⟩
+  · simp only [len]; exact_mod_cast hn
+  · simp only [index, if_pos (Int.natCast_nonneg n), Int.toNat_natCast,
+      List.getD_eq_getElem _ default hn]
+    exact hvaln
+
+/-- vstd `filter_distributes_over_add`. -/
+@[simp, grind =] theorem filter_add (a b : Seq α) (p : α → Prop) :
+    (a.add b).filter p = (a.filter p).add (b.filter p) := by
+  simp [filter, add]
+
+/-- Filtering the empty sequence: what `lemma_filter_len` and sequence
+extensionality give Verus. -/
+@[simp, grind =] theorem filter_empty (p : α → Prop) :
+    (empty : Seq α).filter p = empty := rfl
+
+open Classical in
+/-- The `push` step of vstd's defining recursion for `filter`: an element
+is appended iff the predicate keeps it. This is not a global simp/grind
+fact — vstd has it only through the opt-in `lemma_filter_push` — so an
+obligation gets it through an explicit `broadcast use group_seq_extra`
+(the registry maps the group to this theorem), never from the definition.
+Broadcasting the individual generic lemma instead lowers to the lemma's
+quantified vstd fact, whose free predicate type needs a `Decidable
+(pred elem)` instance; the group hint avoids that. -/
+theorem filter_push (s : Seq α) (x : α) (p : α → Prop) :
+    (s.push x).filter p =
+      if p x then (s.filter p).push x else s.filter p := by
+  by_cases h : p x
+  · have hx : @decide (p x) (Classical.propDecidable _) = true :=
+      decide_eq_true h
+    simp [push, filter, List.filter_append, hx, h]
+  · have hx : @decide (p x) (Classical.propDecidable _) = false :=
+      decide_eq_false h
+    simp [push, filter, List.filter_append, hx, h]
+
+open Classical in
+/-- vstd `lemma_filter_len_push`: pushing one element grows the filter by
+one iff the predicate keeps it. Like `filter_push`, opt-in only. -/
+theorem len_filter_push (s : Seq α) (p : α → Prop) (x : α) :
+    ((s.push x).filter p).len =
+      (s.filter p).len + (if p x then 1 else 0) := by
+  rw [filter_push]
+  by_cases h : p x <;> simp [h, len_push]
+
+/-- `drop_last` plus `last` reconstructs a nonempty sequence. -/
+theorem push_last_dropLast [Inhabited α] (s : Seq α) (h : s.len ≠ 0) :
+    s.dropLast.push s.last = s := by
+  have hnn := len_nonneg s
+  have hpos : 0 < s.len := by omega
+  simp only [dropLast, last]
+  rw [subrange_push s 0 (s.len - 1) (by omega) (by omega) (by omega)]
+  rw [show s.len - 1 + 1 = s.len by omega, subrange_all]
+
+open Classical in
+/-- vstd's defining body for `filter`, verbatim (for a nonempty `s`):
+recurse on `drop_last` and append the last element iff the predicate holds.
+With `filter_empty` and `filter_push` this pins the fold model to the same
+function vstd defines, not merely to one with the same length. -/
+theorem filter_dropLast [Inhabited α] (s : Seq α) (p : α → Prop)
+    (h : s.len ≠ 0) :
+    s.filter p =
+      if p s.last then (s.dropLast.filter p).push s.last
+      else s.dropLast.filter p := by
+  calc
+    s.filter p = (s.dropLast.push s.last).filter p := by
+      rw [push_last_dropLast s h]
+    _ = if p s.last then (s.dropLast.filter p).push s.last
+          else s.dropLast.filter p := filter_push s.dropLast s.last p
+
+/-- vstd's deprecated `filter_lemma`: the three always-on facts as one
+conjunction. The individual mirrors are `filter_pred`, `filter_contains`
+and `len_filter_le`; this records the exact statement vstd proves (and the
+one `group_filter_ensures` broadcasts). -/
+theorem filter_lemma [Inhabited α] (s : Seq α) (p : α → Prop) :
+    (∀ i : Int, 0 ≤ i → i < (s.filter p).len →
+      p ((s.filter p).index i)) ∧
+    (∀ i : Int, 0 ≤ i → i < s.len → p (s.index i) →
+      (s.filter p).contains (s.index i)) ∧
+    (s.filter p).len ≤ s.len := by
+  refine ⟨?_, ?_, ?_⟩
+  · exact fun i low high => filter_pred s p i low high
+  · exact fun i low high holds => filter_contains s p i low high holds
+  · exact len_filter_le s p
+
 /-- `drop_last` shrinks the length by one (in range). -/
 @[simp] theorem len_dropLast (s : Seq α) (h : 0 < s.len) :
     s.dropLast.len = s.len - 1 := by
