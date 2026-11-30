@@ -281,6 +281,24 @@ or a discarded scope end with it.
   two-phase borrow shape (temp definition, prophecy writeback before the
   call) is as emitted today; reference-typed temporaries only alias, and
   every other reference-valued assignment fails closed.
+- **Markers on values that are not references.** Verus resolves every
+  value it drops or moves, and guards a variant's payload by the variant
+  test: the residual of `?` arrives as `tmp is Break ==>
+  has_resolved(tmp->Break_0)`, and an owned loop operand is resolved at
+  the loop head. Only a `&mut` carries a prophecy, so these assumptions
+  are left out, which is always sound. A guarded marker on a `&mut`
+  stays outside the fragment.
+- **A binding made in one arm only** is visible after the branch exactly
+  when the other arm cannot reach the join (it returned): the `?`
+  desugaring binds its `Continue` payload in the arm that falls through
+  and reads it afterwards. Otherwise such a binding stays arm-local.
+- **`?` passing an error through unconverted.** vstd states the
+  conversion as the uninterpreted `spec_from::<S, T>(value, ret)` and
+  gives it one axiom in the always-on default group, `spec_from::<T,
+  T>(t, s) ==> t == s`. Where the two Rust types are equal the
+  application lowers to its conjunction with that equality — equivalent
+  under the axiom, in any position. The axiom is vstd's (`admit` in its
+  body); it is trusted here exactly as there.
 - **Guards:** differential cases c73–c77, including `ensures
   *final(x) == *old(x)` with a mutating body and a havocked caller
   assert — both must fail in *both* verifiers. c244–c247 pin the
@@ -288,7 +306,14 @@ or a discarded scope end with it.
   `match` with true postconditions (c244), a postcondition that holds of
   the `else` arm only (c245), and `final(x)` asserted after a join (c246)
   and after an arm that returned (c247) — the three negatives must fail
-  in both verifiers.
+  in both verifiers. c252–c256 pin `?`: datatype and integer error
+  payloads with postconditions on both exits (c252, c255), a false claim
+  about `final(x)` on the early return (c253), a wrong error value (c254)
+  — both negatives must fail in both verifiers — and an owned operand
+  resolved in a `while` condition (c256). c266/c267 are the recorded
+  two-`&mut` starter and its guarded-datatype-residual reduction; c268/
+  c269 pin that an error path still owes `final(..)` unchanged after a
+  bump and after a push.
 
 ## Range `for` loops (specialized at lowering)
 

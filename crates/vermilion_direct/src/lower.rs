@@ -307,19 +307,37 @@ fn register_datatype(ctx: ExpCtx<'_>, dt: &vir::ast::Dt) -> Result<FunctionId, S
         .datatypes_in_flight
         .borrow_mut()
         .push(dt.clone());
-    let mut variants = Vec::new();
-    for variant in declaration.x.variants.iter() {
-        let mut fields = Vec::new();
-        for field in variant.fields.iter() {
-            let (typ, _mode, _visibility) = &field.a;
-            fields.push(Binder::new(field.name.to_string(), binder_type(ctx, typ)?));
+    // The registration is DECLARATION-scoped, like `register_spec_fn`'s:
+    // field types are expressed in the datatype's own type parameters. A
+    // call site's active substitution must not leak in — `Option::ok_or<T,
+    // E>` substitutes `T`/`E`, the very names `Result<T, E>` declares, and
+    // the first such contract to mention `Result` then emitted
+    // `Ok (_0 : Int)` for every later instantiation.
+    let decl_ctx = ExpCtx { typ_substs: None, ..ctx };
+    // Lowered as one fallible step so the in-flight entry is removed on
+    // failure too: a caller may recover from a refusal (a generic spec fn
+    // that turns out to need an instance), and a stale entry would make the
+    // next mention of this datatype look like a self-reference.
+    let variants = (|| {
+        let mut variants = Vec::new();
+        for variant in declaration.x.variants.iter() {
+            let mut fields = Vec::new();
+            for field in variant.fields.iter() {
+                let (typ, _mode, _visibility) = &field.a;
+                fields.push(Binder::new(
+                    field.name.to_string(),
+                    binder_type(decl_ctx, typ)?,
+                ));
+            }
+            variants.push(VariantView {
+                name: variant.name.to_string(),
+                fields,
+            });
         }
-        variants.push(VariantView {
-            name: variant.name.to_string(),
-            fields,
-        });
-    }
+        Ok::<_, String>(variants)
+    })();
     ctx.registry.datatypes_in_flight.borrow_mut().pop();
+    let mut variants = variants?;
     // A declaration with no variants (Verus's anonymous exec-closure
     // datatypes are opaque) still needs an inhabitable Lean inductive:
     // synthesize a single nullary variant. Nothing constructs or projects
@@ -2765,8 +2783,39 @@ fn lower_exp_impl(ctx: ExpCtx<'_>, env: &Env, exp: &Exp) -> Result<Expr, String>
                                 .iter()
                                 .map(|argument| lower_exp(ctx, env, argument))
                                 .collect::<Result<Vec<_>, _>>()?;
+                            // vstd's `spec_from::<S, T>(value, ret)` — the
+                            // error conversion of `?` — is uninterpreted, with
+                            // one axiom in the always-on `group_vstd_default`:
+                            // `spec_from::<T, T>(t, s) ==> t == s`. Under that
+                            // axiom the predicate at ONE type is equivalent
+                            // to its conjunction with the equality, wherever
+                            // it occurs, so conjoining the equality is how an
+                            // error passed through unconverted keeps its
+                            // identity — no quantified axiom involved. The
+                            // test is on the Rust types: two that merely
+                            // share a Lean model get nothing.
+                            let identity = (matches!(&fun.path.krate, CrateId::Vstd)
+                                && segments == ["std_specs", "control_flow", "spec_from"]
+                                && target_typs.len() == 2
+                                && value_args.len() == 2
+                                && vir::ast_util::types_equal(
+                                    &resolve_typ(ctx, &target_typs[0]),
+                                    &resolve_typ(ctx, &target_typs[1]),
+                                ))
+                            .then(|| {
+                                let equal = if is_bool(&resolve_typ(ctx, &args[0].typ)) {
+                                    BinOp::Iff
+                                } else {
+                                    BinOp::Eq
+                                };
+                                Expr::binary(equal, value_args[0].clone(), value_args[1].clone())
+                            });
                             lowered.extend(value_args);
-                            return Ok(Expr::Apply(id, type_args, lowered));
+                            let application = Expr::Apply(id, type_args, lowered);
+                            return Ok(match identity {
+                                Some(identity) => Expr::binary(BinOp::And, application, identity),
+                                None => application,
+                            });
                         }
                     }
                     return Err(format!(
@@ -3842,6 +3891,45 @@ fn split_cond_setup<'x>(
     Some((flat, guard, resolutions))
 }
 
+/// Is an ASSUMED `exp` nothing but resolution of non-reference values?
+///
+/// Verus's resolution inference assumes `has_resolved(v)` for every value it
+/// drops or moves, references or not, and guards the payload of a variant by
+/// the variant test: the residual of `?` is resolved by
+/// `tmp is Break ==> has_resolved(tmp->Break_0)`. Only a `&mut` carries a
+/// prophecy; for any other type the marker says nothing the sequential
+/// fragment models, and leaving an assumption out is always sound. The
+/// recursion is exact: an unknown shape (including a reference-typed marker
+/// under any guard) answers `false`, so it is still lowered and fails closed
+/// rather than being treated as true.
+fn is_vacuous_resolution(exp: &Exp) -> bool {
+    match &exp.x {
+        ExpX::UnaryOpr(UnaryOpr::HasResolved(typ), _) => {
+            !matches!(undecorate(typ), TypX::MutRef(_))
+        }
+        ExpX::Binary(BinaryOp::Implies, _, conclusion) => is_vacuous_resolution(conclusion),
+        ExpX::Binary(BinaryOp::And, lhs, rhs) => {
+            is_vacuous_resolution(lhs) && is_vacuous_resolution(rhs)
+        }
+        _ => false,
+    }
+}
+
+/// Does control never fall out of the end of `statements`? True when one of
+/// them closes the path (`assume false`, what a `return`, `break` or
+/// `continue` leaves behind) or branches into two arms that both do.
+fn statements_diverge(statements: &[Statement]) -> bool {
+    statements.iter().any(|statement| match statement {
+        Statement::Assume(Expr::False) => true,
+        Statement::Branch {
+            then_branch,
+            else_branch,
+            ..
+        } => statements_diverge(then_branch) && statements_diverge(else_branch),
+        _ => false,
+    })
+}
+
 fn assert_id_string(assert_id: &Option<vir::sst::AssertId>, default: &str) -> String {
     assert_id
         .as_ref()
@@ -4180,6 +4268,11 @@ impl Lowering<'_> {
                 Ok(())
             }
             StmX::Assume(exp) => {
+                // An owned value Verus resolves at the loop head (`items`
+                // in `while i < items.len()`): nothing to evaluate.
+                if is_vacuous_resolution(exp) {
+                    return Ok(());
+                }
                 let expression = lower_exp(self.ctx, &self.env, exp)?;
                 if last_assertion.as_ref() == Some(&expression) {
                     *last_assertion = None;
@@ -4769,6 +4862,10 @@ impl Lowering<'_> {
             .collect();
         keys.sort_by_key(|key| format!("{key:?}"));
 
+        // Whether an arm reaches the join at all (before the join equations
+        // are appended to it).
+        let then_diverges = statements_diverge(&then_statements);
+        let else_diverges = statements_diverge(&else_statements);
         let mut joins = Vec::new();
         for key in keys {
             let then_value = then_env.get(&key);
@@ -4783,7 +4880,23 @@ impl Lowering<'_> {
                 continue;
             }
             let (Some(then_value), Some(else_value)) = (then_value, else_value) else {
-                // Assigned on one path only: branch-local, invisible after.
+                // Assigned on one path only: branch-local, invisible after —
+                // unless the other arm never reaches the join. The `?`
+                // desugaring binds its `Continue` payload inside the arm that
+                // falls through and reads it after the `if`; the arm that
+                // returns is dead, so that binding is the variable's value on
+                // every path into the continuation. Its value is the one
+                // snapshotted in the surviving arm, so it stays path-correct;
+                // arm-introduced binders it mentions survive the branch
+                // (docs/vcgen.md, (BRANCH)).
+                let live = match (then_value, else_value) {
+                    (Some(value), None) if else_diverges => Some(value),
+                    (None, Some(value)) if then_diverges => Some(value),
+                    _ => None,
+                };
+                if let Some(value) = live {
+                    self.env.insert(key.clone(), value.clone());
+                }
                 continue;
             };
             let typ = self
@@ -6276,11 +6389,12 @@ impl Lowering<'_> {
                 // Resolution of a non-reference value (Verus resolves
                 // type-recursively) is vacuous in the sequential fragment:
                 // `&mut` cannot occur inside data here, so a plain value
-                // carries no prophecy to resolve.
-                if let ExpX::UnaryOpr(UnaryOpr::HasResolved(typ), _) = &exp.x {
-                    if !matches!(undecorate(typ), TypX::MutRef(_)) {
-                        return Ok(());
-                    }
+                // carries no prophecy to resolve. A variant's payload
+                // arrives guarded by the variant test (`?`'s residual); a
+                // reference-typed marker, guarded or not, is not covered
+                // here and still reaches `lower_exp`, which refuses it.
+                if is_vacuous_resolution(exp) {
+                    return Ok(());
                 }
                 // The well-typedness of a reference-typed temporary is
                 // re-established piecewise (phase-1 definition equates it

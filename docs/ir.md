@@ -577,10 +577,16 @@ BINOP     ::= add | sub | mul | ediv | emod
   for the result, and at `has_resolved` equates that future with the current
   value of the concrete destination. This supports static custom `IndexMut`
   calls without exposing references or prophecies in the textual IR.
-  Everything outside this
+  A `has_resolved` marker on a value that is not a reference carries no
+  prophecy and is dropped, also when Verus guards it by a variant test
+  (the residual of `?`: `tmp is Break ==> has_resolved(tmp->Break_0)`)
+  or places it in a `while` condition's setup. A variable bound in one arm
+  of a branch only is visible after it exactly when the other arm cannot
+  reach the join — the `?` desugaring binds its `Continue` payload that
+  way. Everything outside this
   discipline (`final` in a spec position with no resolved borrow, call
   contract, or postcondition; non-variable `&mut` arguments; `&mut`
-  values escaping into data) fails closed.
+  values escaping into data; a guarded marker on a `&mut`) fails closed.
 - `break`/`continue` never appear as IR statements: the Rust lowering
   expands each site inside the loop body into its Verus obligations — at a
   `continue`, `(invariant preserve …)` checks for the at-entry invariants
