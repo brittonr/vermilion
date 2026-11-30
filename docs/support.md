@@ -73,7 +73,7 @@ and case-study reports before generalizing them to a whole crate.
   `default_ensures` are assumed exactly when the call runs the provided
   body and never for an overriding impl; trait spec fns resolve through
   implementations generic in their own parameters — differential cases
-  c248–c251 and c263–c265;
+  c248–c251, c263–c265 and c278;
 - `&mut self` methods writing fields: record-update semantics through
   the prophecy contracts —
   [examples/m3-mut-fields](../examples/m3-mut-fields/README.md);

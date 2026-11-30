@@ -701,8 +701,9 @@ implementation matches and every parameter is determined.
   `max` still verifies), c264 (an explicitly specified newtype: all five
   operators and `min`/`max` through the provided bodies, plus a user type
   whose overridden `lt` supplies the fact its provided `max` consumes),
-  and c265 (a wrong `>=` claim about `>`, and an overridden `max` whose
-  control claim must NOT follow from the provided body's
+  c265 (a wrong `>=` claim about `>`), and c278 (an overridden `max`
+  returning `Odd(0)`: with `obeys_cmp_spec()` false its `r == a || r == b`
+  claim is genuinely false, and must NOT follow from the provided body's
   `default_ensures`).
 
 ## Function-item contract predicates
@@ -731,7 +732,7 @@ type arguments select).
   `call_ensures` of the callee. A postcondition stated directly as
   `call_ensures(f, args, r)` about `r` is therefore not provable from the
   call alone.
-- **Guards:** the default-ensures cases above (c248–c251, c263–c265);
+- **Guards:** the default-ensures cases above (c248–c251, c263–c265, c278);
   `call_requires` on a function item keeps its lowering refusal.
 
 ## Spec function instances
