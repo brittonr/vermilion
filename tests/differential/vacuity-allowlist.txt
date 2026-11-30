@@ -14,6 +14,13 @@ a798aaa25a98ccea  # c172_while_condition_short_circuit_ok.checked_condition_shor
 2a99009f621c7513  # c172_while_condition_short_circuit_ok.checked_condition_short_circuits.assert_1: short-circuit condition: the loop body is unreachable
 f5b2ab30b0fbb9c1  # c172_while_condition_short_circuit_ok.checked_condition_short_circuits.assert_2: short-circuit condition: the loop body is unreachable
 d2a9379cd724658b  # c252_question_mark_enum_error_ok.pick.ensures_3_0: `?` returned early, so `input` is None: the clause's guard `input is Some` contradicts it (the path's own hypotheses do not)
+125382fd803cc2be  # c276_question_mark_user_helper_match_ok.fetch.ensures_3_0: `?` returned early, so `y` is None: the clause's guard `y is Some` contradicts it
+921c4cb8acce0795  # c276_question_mark_user_helper_match_ok.fetch.ensures_4_0: the `None` arm returned, so `x` is None: the clause's guard `x is Some` contradicts it
+a8c0b226f5cba146  # c276_question_mark_user_helper_match_ok.fetch.ensures_4_1: the `None` arm returned, so `x` is None: the clause's guard `x is Some` contradicts it
+b3660d18c934ef7a  # c277_question_mark_err_final_plus_one_wrong.fetch.ensures_3_0: `?` returned early, so `y` is None: the clause's guard `y is Some` contradicts it
+e7f2e8fad17b4255  # c277_question_mark_err_final_plus_one_wrong.fetch.ensures_4_0: the `None` arm returned, so `x` is None: the clause's guard `x is Some` contradicts it
+a63c1aeb626d343e  # c277_question_mark_err_final_plus_one_wrong.fetch.ensures_4_1: the `None` arm returned, so `x` is None: the clause's guard `x is Some` contradicts it
+65d6799694f269cc  # c268_early_err_bump_final_wrong.bump_then_err.ensures_2: the `Ok` return's guard `r is Err` is false, so the clause is dead on that path
 408c541826bf7832  # c29_continue_decreases_violated.spin.assert_0: after `continue` with the s == 0 invariant
 ff3d14f331b5063c  # c29_continue_decreases_violated.spin.assert_0_decreases: after `continue` with the s == 0 invariant
 b1b578751716b825  # c29_continue_decreases_violated.spin.invariant_preserve_0_0: after `continue` with the s == 0 invariant

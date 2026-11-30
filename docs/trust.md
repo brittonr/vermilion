@@ -313,7 +313,10 @@ or a discarded scope end with it.
   resolved in a `while` condition (c256). c266/c267 are the recorded
   two-`&mut` starter and its guarded-datatype-residual reduction; c268/
   c269 pin that an error path still owes `final(..)` unchanged after a
-  bump and after a push.
+  bump and after a push. c276 applies `?` to a user helper's `Result`
+  inside a `match` arm and proves both exits with state/effects
+  postconditions; c277 is its negative, claiming
+  `final(s).n == old(s).n + 1` on the untouched error path.
 
 ## Range `for` loops (specialized at lowering)
 
