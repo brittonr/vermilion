@@ -11,4 +11,13 @@ pub enum Ev { One(In), Two }
 fn dup(x: &Ev) -> (r: Ev) {
     x.clone()
 }
+// A genuine caller obligation (the derive itself has no ensures): cloning
+// a borrow leaves its referent readable. Its postcondition is the
+// source-mapped obligation the differential harness needs for this case.
+fn keep(x: &In) -> (a: u64)
+    ensures a == x.a,
+{
+    let copy = x.clone();
+    x.a
+}
 }
