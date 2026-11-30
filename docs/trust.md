@@ -310,7 +310,11 @@ or a discarded scope end with it.
   payloads with postconditions on both exits (c252, c255), a false claim
   about `final(x)` on the early return (c253), a wrong error value (c254)
   — both negatives must fail in both verifiers — and an owned operand
-  resolved in a `while` condition (c256).
+  resolved in a `while` condition (c256). c266–c269 compare a two-`&mut`
+  `let … else` with a guarded `?` residual and reject unchanged-on-`Err`
+  claims after an increment or a vector push. c276/c277 use a helper's
+  `Result` in a `match` arm and reject an increment claimed on an untouched
+  error path.
 
 ## Range `for` loops (specialized at lowering)
 
@@ -566,9 +570,12 @@ with the predicate decided classically, and the model definition is kept
 out of the simp and grind sets: the ladder knows `filter` through the four
 facts vstd's always-on `group_seq_lib_default` supplies (`lemma_filter_len`,
 `lemma_filter_pred`, `lemma_filter_contains`,
-`filter_distributes_over_add`), each a proved theorem of the model, and
-through nothing else. `reveal(Seq::filter)` has no effect on the machine
-attempt; a proof that needs the definition is written in the twin.
+`filter_distributes_over_add`), each a proved theorem of the model.
+`broadcast use Seq::group_seq_extra` additionally supplies reverse
+membership, push and push-length. Those theorems have no global simp or
+grind attribute. The empty and `drop_last`/`last` equations prove this
+model has vstd's defining recursion; `reveal(Seq::filter)` does not add
+that recursion to proof search.
 
 - **Guards:** c133/c134 (`Multiset::add` through the registry:
   congruence positive, add-is-not-identity negative); c158/c159 (exact `u64`
@@ -577,7 +584,8 @@ attempt; a proof that needs the definition is written in the twin.
   plus the Verus fork's per-width rotation and native byte tests;
   c260–c262 (`Seq::filter`: the four default facts, a false length claim,
   and a true claim that needs the hidden definition — the last two must
-  fail on both sides).
+  fail on both sides). c273/c274 exercise scoped push facts, both
+  membership directions and the rejection of blanket length equality.
 
 ## `broadcast use` hints (V4)
 
@@ -729,6 +737,10 @@ implementation matches and every parameter is determined.
   impl violating the trait ensures must fail both sides). c248/c249
   (`max`/`min` through the provided body, and a false claim about `max`),
   c250/c251 (comparison operators on `Option<u64>`, and a false claim).
+  c263/c264 distinguish an unspecified derived order from an explicit
+  field-order specification. c265 rejects `>` claimed equivalent to `>=`;
+  c278 rejects a default-body guarantee for an overridden `max` that can
+  return neither input.
 
 ## Function-item contract predicates
 
@@ -766,7 +778,9 @@ type arguments select).
   derives lowers and verifies), c258 (a claim about a derived clone's
   result, which has no specification, fails on both sides), c259 (a false
   ensures on a hand-written `clone` built from field clones fails on both
-  sides), and the default-ensures cases above.
+  sides), and the default-ensures cases above. c270/c271 cover nested
+  derived and `Vec` fields; c272/c275 check both sides of the `Copy`
+  derive's equality contract.
 
 ## Spec function instances
 

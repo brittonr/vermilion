@@ -68,14 +68,17 @@ and case-study reports before generalizing them to a whole crate.
 - traits with contracts (statically dispatched): trait spec fns, inherited
   requires/ensures proved at call sites and against impl bodies —
   [examples/m3-traits](../examples/m3-traits/README.md);
-- std traits through vstd's specifications: methods a trait provides
-  (`Ord::max`/`min`, the comparison operators on `Option`), and
-  `#[derive(Clone)]` over `Vec`, `Option` and nested derived fields. As in
-  Verus, nothing is known about the result of a derived clone that is not
-  a copy — differential cases c248–c251 and c257–c259;
+- provided comparison operators and `Ord::max`/`min` through vstd's
+  contracts. A provided body's guarantees do not apply to an override;
+  deriving `Ord` alone does not specify field order — c248–c251,
+  c263–c265 and c278;
+- `#[derive(Clone)]` over `Vec`, `Option` and nested derived fields.
+  The automatic `Copy` derive supplies equality; a non-`Copy` derive
+  does not gain that contract — c257–c259, c270–c272 and c275;
 - the `?` operator on `Result`, with integer and datatype error payloads;
   an error passed through unconverted is known to be the same value —
-  differential cases c252–c255;
+  both the state and effects vector are checked at each early return —
+  c252–c255, c266–c269 and c276–c277;
 - `&mut self` methods writing fields: record-update semantics through
   the prophecy contracts —
   [examples/m3-mut-fields](../examples/m3-mut-fields/README.md);
