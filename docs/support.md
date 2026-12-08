@@ -114,11 +114,13 @@ and case-study reports before generalizing them to a whole crate.
   contract, including custom indexed destinations returned as `&mut` —
   Verus's prophecy encoding resolved at lowering time —
   [examples/m3-mutref](../examples/m3-mutref/README.md);
-- slices `&[T]` through their `Seq` view —
+- slices `&[T]` through their `Seq` view, including the physical `usize`
+  length invariant for unbounded-length slice loops (c283–c284) —
   [examples/m3-slices](../examples/m3-slices/README.md);
-- machine bit operations: `&`, `|`, `^`, shifts as `Vermilion.Bits`
-  over `BitVec` — proved conversions and identity set, nothing trusted —
-  and `by (bit_vector)` blocks as isolated queries —
+- machine bit operations: `&`, `|`, `^`, `!` (`BitNot` on fixed unsigned
+  widths, pinned `usize`, and signed integers — c279–c282), shifts as
+  `Vermilion.Bits` over `BitVec` — proved conversions and identity set,
+  nothing trusted — and `by (bit_vector)` blocks as isolated queries —
   [examples/m4-bitvec](../examples/m4-bitvec/README.md);
 - nonlinear arithmetic: bounded-product goals on the `nlinarith`
   ladder rung — [examples/m4-nonlinear](../examples/m4-nonlinear/README.md)

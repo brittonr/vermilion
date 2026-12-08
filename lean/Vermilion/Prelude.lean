@@ -317,7 +317,14 @@ theorem toNat_ofInt_of_range (w : Nat) (x : Int)
   omega
 
 /-- Logical shifts stay in the unsigned range (mirrors `band_lt` — gives
-the arithmetic rungs an atom bound for every `shr` application). -/
+the arithmetic rungs an atom bound for every `shl`/`shr` application). -/
+@[simp, grind] theorem shl_nonneg (w : Nat) (x y : Int) :
+    0 ≤ shl w x y := Int.natCast_nonneg _
+@[simp, grind] theorem shl_lt (w : Nat) (x y : Int) :
+    shl w x y < (2 : Int) ^ w := by
+  have h := BitVec.isLt ((BitVec.ofInt w x) <<< y.toNat)
+  simp only [shl]
+  exact_mod_cast h
 @[simp, grind] theorem shr_nonneg (w : Nat) (x y : Int) :
     0 ≤ shr w x y := Int.natCast_nonneg _
 @[simp, grind] theorem shr_lt (w : Nat) (x y : Int) :
@@ -387,6 +394,284 @@ typically asked for; each is a kernel-checked `BitVec` fact). -/
     (low : 0 ≤ x) (high : x < (2 : Int) ^ w) : band w x x = x := by
   simp only [band, BitVec.and_self]
   exact toNat_ofInt_of_range w x low high
+
+private theorem ofInt_band (w : Nat) (a b : Int) :
+    BitVec.ofInt w (band w a b) = BitVec.ofInt w a &&& BitVec.ofInt w b := by
+  apply BitVec.eq_of_toNat_eq
+  have h := toNat_ofInt_of_range w (band w a b) (band_nonneg w a b) (band_lt w a b)
+  simp only [band] at h ⊢
+  omega
+
+private theorem ofInt_bxor (w : Nat) (a b : Int) :
+    BitVec.ofInt w (bxor w a b) = BitVec.ofInt w a ^^^ BitVec.ofInt w b := by
+  apply BitVec.eq_of_toNat_eq
+  have h := toNat_ofInt_of_range w (bxor w a b) (bxor_nonneg w a b) (bxor_lt w a b)
+  simp only [bxor] at h ⊢
+  omega
+
+private theorem ofInt_allOnes (w : Nat) :
+    BitVec.ofInt w ((2 : Int) ^ w - 1) = BitVec.allOnes w := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_allOnes]
+  have hpos : (1 : Int) ≤ (2 : Int) ^ w := by
+    have : (0 : Int) < (2 : Int) ^ w := by positivity
+    omega
+  have h := toNat_ofInt_of_range w ((2 : Int) ^ w - 1) (by omega) (by omega)
+  have hpow : ((2 ^ w : Nat) : Int) = (2 : Int) ^ w := by push_cast; rfl
+  omega
+
+/-- Left shift is multiplication modulo `2^w` for in-range unsigned `x`. -/
+theorem shl_eq_mul_mod (w : Nat) (x k : Int)
+    (low : 0 ≤ x) (high : x < (2 : Int) ^ w) :
+    shl w x k = (x * (2 : Int) ^ k.toNat) % (2 : Int) ^ w := by
+  have hto : (((BitVec.ofInt w x)).toNat : Int) = x :=
+    toNat_ofInt_of_range w x low high
+  simp only [shl, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  rw [Int.natCast_mod, Int.natCast_mul, Nat.cast_pow, Nat.cast_pow, hto]
+  norm_num
+
+/-- Non-overflowing left shift is exact multiplication by `2^k`. -/
+theorem shl_eq_mul (w : Nat) (x k : Int)
+    (low : 0 ≤ x) (high : x < (2 : Int) ^ w)
+    (hbound : x * (2 : Int) ^ k.toNat < (2 : Int) ^ w) :
+    shl w x k = x * (2 : Int) ^ k.toNat := by
+  rw [shl_eq_mul_mod w x k low high]
+  exact Int.emod_eq_of_lt (mul_nonneg low (by positivity)) hbound
+
+private theorem nat_or_shiftLeft_eq_add (lo hi k : Nat) (hlo : lo < 2 ^ k) :
+    lo ||| (hi <<< k) = lo + hi * 2 ^ k := by
+  induction k generalizing lo with
+  | zero =>
+    have : lo = 0 := by omega
+    subst this; simp
+  | succ k ih =>
+    have hdiv : (lo ||| (hi <<< (k + 1))) / 2 = (lo / 2) ||| (hi <<< k) := by
+      rw [Nat.or_div_two]
+      congr 1
+      rw [Nat.shiftLeft_eq, Nat.shiftLeft_eq, Nat.pow_succ, ← Nat.mul_assoc,
+        Nat.mul_div_cancel _ (by decide)]
+    have hmod : (lo ||| (hi <<< (k + 1))) % 2 = lo % 2 := by
+      have ht := Nat.testBit_or lo (hi <<< (k + 1)) 0
+      rw [Nat.testBit_shiftLeft] at ht
+      simp only [Nat.testBit_zero, Nat.not_le.mpr (Nat.zero_lt_succ k), decide_false,
+        Bool.false_and, Bool.or_false] at ht
+      rcases Nat.mod_two_eq_zero_or_one lo with h1 | h1 <;>
+        rcases Nat.mod_two_eq_zero_or_one (lo ||| hi <<< (k + 1)) with h2 | h2 <;>
+        simp_all
+    have hstep := ih (lo / 2) (by rw [Nat.pow_succ] at hlo; omega)
+    rw [hstep] at hdiv
+    have hpow : hi * 2 ^ (k + 1) = (hi * 2 ^ k) * 2 := by
+      rw [Nat.pow_succ, Nat.mul_assoc]
+    omega
+
+/-- Disjoint bit-range OR equals addition: when `lo < 2^k` and `hi * 2^k < 2^w`,
+`bor w lo (shl w hi k) = lo + hi * 2^k` (e.g. little-endian byte assembly). -/
+theorem bor_shl_eq_add (w : Nat) (lo hi k : Int)
+    (hlo0 : 0 ≤ lo) (hkw : k.toNat ≤ w)
+    (hlo : lo < (2 : Int) ^ k.toNat)
+    (hhi0 : 0 ≤ hi) (hhi : hi * (2 : Int) ^ k.toNat < (2 : Int) ^ w) :
+    bor w lo (shl w hi k) = lo + hi * (2 : Int) ^ k.toNat := by
+  have hpow_le : (2 : Int) ^ k.toNat ≤ (2 : Int) ^ w :=
+    pow_le_pow_right₀ (by norm_num) hkw
+  have hlo_w : lo < (2 : Int) ^ w := lt_of_lt_of_le hlo hpow_le
+  have hpow_pos : (1 : Int) ≤ (2 : Int) ^ k.toNat := by
+    have : (0 : Int) < (2 : Int) ^ k.toNat := by positivity
+    omega
+  have hhi_le : hi ≤ hi * (2 : Int) ^ k.toNat := by
+    simpa [mul_one] using mul_le_mul_of_nonneg_left hpow_pos hhi0
+  have hhi_w : hi < (2 : Int) ^ w := lt_of_le_of_lt hhi_le hhi
+  have hshl : shl w hi k = hi * (2 : Int) ^ k.toNat :=
+    shl_eq_mul w hi k hhi0 hhi_w hhi
+  have hlo_nat : (BitVec.ofInt w lo).toNat = lo.toNat := by
+    have := toNat_ofInt_of_range w lo hlo0 hlo_w; omega
+  have hhi_nat : (BitVec.ofInt w (shl w hi k)).toNat = hi.toNat <<< k.toNat := by
+    have h1 := toNat_ofInt_of_range w (shl w hi k) (shl_nonneg w hi k) (shl_lt w hi k)
+    have h2 : ((hi.toNat * 2 ^ k.toNat : Nat) : Int) = hi * (2 : Int) ^ k.toNat := by
+      push_cast; rw [Int.toNat_of_nonneg hhi0]
+    rw [Nat.shiftLeft_eq]
+    rw [hshl] at h1 ⊢
+    rw [← h2] at h1 ⊢
+    exact_mod_cast h1
+  have hlo_lt_nat : lo.toNat < 2 ^ k.toNat := by
+    have h1 : ((2 ^ k.toNat : Nat) : Int) = (2 : Int) ^ k.toNat := by push_cast; rfl
+    omega
+  simp only [bor, BitVec.toNat_or, hlo_nat, hhi_nat]
+  rw [nat_or_shiftLeft_eq_add lo.toNat hi.toNat k.toNat hlo_lt_nat]
+  push_cast
+  rw [Int.toNat_of_nonneg hlo0, Int.toNat_of_nonneg hhi0]
+
+/-- Bitwise NOT on an in-range unsigned `w`-bit integer equals `(2^w - 1) - x`. -/
+theorem bxor_allOnes_eq_sub (w : Nat) (x : Int)
+    (low : 0 ≤ x) (high : x < (2 : Int) ^ w) :
+    bxor w x ((2 : Int) ^ w - 1) = (2 : Int) ^ w - 1 - x := by
+  simp only [bxor, ofInt_allOnes, BitVec.xor_allOnes, BitVec.toNat_not]
+  have h := toNat_ofInt_of_range w x low high
+  have hpow : ((2 ^ w : Nat) : Int) = (2 : Int) ^ w := by push_cast; rfl
+  have hlt : (BitVec.ofInt w x).toNat < 2 ^ w := BitVec.isLt _
+  omega
+
+/-- Numeral-friendly form of `bxor_allOnes_eq_sub`: matches concrete all-ones
+literals (`255`, `65535`, `4294967295`, `18446744073709551615`) via an `omega`
+side condition. -/
+theorem bxor_mask_eq_sub (w : Nat) (x mask : Int)
+    (low : 0 ≤ x) (high : x < (2 : Int) ^ w) (hmask : mask = (2 : Int) ^ w - 1) :
+    bxor w x mask = mask - x := by
+  subst hmask
+  exact bxor_allOnes_eq_sub w x low high
+
+/-- Masking a value with its own bitwise complement yields zero. -/
+@[simp, grind =] theorem band_bxor_allOnes_self (w : Nat) (x : Int) :
+    band w x (bxor w x ((2 : Int) ^ w - 1)) = 0 := by
+  change ((BitVec.ofInt w x &&& BitVec.ofInt w (bxor w x ((2 : Int) ^ w - 1))).toNat : Int) = 0
+  rw [ofInt_bxor, ofInt_allOnes, BitVec.xor_allOnes, BitVec.and_not_self]
+  rfl
+
+/-- Fixed-width literal specializations of `band_bxor_allOnes_self` so `simp`/`grind`
+match the numeral masks emitted for `u8`/`u16`/`u32`/`u64` bitwise NOT. -/
+@[simp, grind =] theorem band_bxor_allOnes_self_8 (x : Int) :
+    band 8 x (bxor 8 x 255) = 0 := band_bxor_allOnes_self 8 x
+@[simp, grind =] theorem band_bxor_allOnes_self_16 (x : Int) :
+    band 16 x (bxor 16 x 65535) = 0 := band_bxor_allOnes_self 16 x
+@[simp, grind =] theorem band_bxor_allOnes_self_32 (x : Int) :
+    band 32 x (bxor 32 x 4294967295) = 0 := band_bxor_allOnes_self 32 x
+@[simp, grind =] theorem band_bxor_allOnes_self_64 (x : Int) :
+    band 64 x (bxor 64 x 18446744073709551615) = 0 := band_bxor_allOnes_self 64 x
+
+/-- Clearing bits with `!b` and then masking by `b` yields zero. -/
+@[simp, grind =] theorem band_band_bxor_allOnes_eq_zero (w : Nat) (a b : Int) :
+    band w (band w a (bxor w b ((2 : Int) ^ w - 1))) b = 0 := by
+  change ((BitVec.ofInt w (band w a (bxor w b ((2 : Int) ^ w - 1))) &&& BitVec.ofInt w b).toNat : Int) = 0
+  rw [ofInt_band, ofInt_bxor, ofInt_allOnes, BitVec.xor_allOnes]
+  have h : (BitVec.ofInt w a &&& ~~~BitVec.ofInt w b) &&& BitVec.ofInt w b = 0#w := by
+    apply BitVec.eq_of_getLsbD_eq; intro i hi
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_zero, hi, decide_true, Bool.true_and]
+    cases (BitVec.ofInt w a).getLsbD i <;> cases (BitVec.ofInt w b).getLsbD i <;> rfl
+  rw [h]; rfl
+
+@[simp, grind =] theorem band_band_bxor_allOnes_eq_zero_8 (a b : Int) :
+    band 8 (band 8 a (bxor 8 b 255)) b = 0 := band_band_bxor_allOnes_eq_zero 8 a b
+@[simp, grind =] theorem band_band_bxor_allOnes_eq_zero_16 (a b : Int) :
+    band 16 (band 16 a (bxor 16 b 65535)) b = 0 := band_band_bxor_allOnes_eq_zero 16 a b
+@[simp, grind =] theorem band_band_bxor_allOnes_eq_zero_32 (a b : Int) :
+    band 32 (band 32 a (bxor 32 b 4294967295)) b = 0 := band_band_bxor_allOnes_eq_zero 32 a b
+@[simp, grind =] theorem band_band_bxor_allOnes_eq_zero_64 (a b : Int) :
+    band 64 (band 64 a (bxor 64 b 18446744073709551615)) b = 0 :=
+  band_band_bxor_allOnes_eq_zero 64 a b
+
+/-- Clearing the `m`-masked bits of `a` (`a & !(a & m)`) leaves no `m` bits set. -/
+@[simp, grind =] theorem band_band_bxor_allOnes_mask (w : Nat) (a m : Int) :
+    band w (band w a (bxor w (band w a m) ((2 : Int) ^ w - 1))) m = 0 := by
+  change ((BitVec.ofInt w (band w a (bxor w (band w a m) ((2 : Int) ^ w - 1))) &&& BitVec.ofInt w m).toNat : Int) = 0
+  rw [ofInt_band, ofInt_bxor, ofInt_band, ofInt_allOnes, BitVec.xor_allOnes]
+  have h : (BitVec.ofInt w a &&& ~~~(BitVec.ofInt w a &&& BitVec.ofInt w m)) &&& BitVec.ofInt w m = 0#w := by
+    apply BitVec.eq_of_getLsbD_eq; intro i hi
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_zero, hi, decide_true, Bool.true_and]
+    cases (BitVec.ofInt w a).getLsbD i <;> cases (BitVec.ofInt w m).getLsbD i <;> rfl
+  rw [h]; rfl
+
+@[simp, grind =] theorem band_band_bxor_allOnes_mask_8 (a m : Int) :
+    band 8 (band 8 a (bxor 8 (band 8 a m) 255)) m = 0 := band_band_bxor_allOnes_mask 8 a m
+@[simp, grind =] theorem band_band_bxor_allOnes_mask_16 (a m : Int) :
+    band 16 (band 16 a (bxor 16 (band 16 a m) 65535)) m = 0 := band_band_bxor_allOnes_mask 16 a m
+@[simp, grind =] theorem band_band_bxor_allOnes_mask_32 (a m : Int) :
+    band 32 (band 32 a (bxor 32 (band 32 a m) 4294967295)) m = 0 :=
+  band_band_bxor_allOnes_mask 32 a m
+@[simp, grind =] theorem band_band_bxor_allOnes_mask_64 (a m : Int) :
+    band 64 (band 64 a (bxor 64 (band 64 a m) 18446744073709551615)) m = 0 :=
+  band_band_bxor_allOnes_mask 64 a m
+
+/-- Disjoint low/high bit ranges have zero intersection: if `0 ≤ x < 2^k` and
+`m` is a multiple of `2^k` (`k ≤ w`), then `band w x m = 0`. -/
+theorem band_of_lt_pow_mul (w k : Nat) (x m : Int)
+    (hx0 : 0 ≤ x) (hx : x < (2 : Int) ^ k) (hkw : k ≤ w)
+    (hm : m % (2 : Int) ^ k = 0) :
+    band w x m = 0 := by
+  have hpow_le : (2 : Int) ^ k ≤ (2 : Int) ^ w := pow_le_pow_right₀ (by norm_num) hkw
+  have hx_nat : (BitVec.ofInt w x).toNat = x.toNat := by
+    have := toNat_ofInt_of_range w x hx0 (lt_of_lt_of_le hx hpow_le); omega
+  have hx_lt : x.toNat < 2 ^ k := by
+    have h1 : ((2 ^ k : Nat) : Int) = (2 : Int) ^ k := by push_cast; rfl
+    omega
+  have hm_div : (BitVec.ofInt w m).toNat % 2 ^ k = 0 := by
+    have hto : (BitVec.ofInt w m).toNat = (m % (2 : Int) ^ w).toNat := by
+      simp [BitVec.toNat_ofInt]
+    rw [hto]
+    have hpow_dvd : (2 : Int) ^ k ∣ (2 : Int) ^ w := pow_dvd_pow 2 hkw
+    have hmod_int : (m % (2 : Int) ^ w) % (2 : Int) ^ k = 0 := by
+      rw [Int.emod_emod_of_dvd _ hpow_dvd, hm]
+    have hnn : 0 ≤ m % (2 : Int) ^ w := Int.emod_nonneg m (by positivity)
+    have hcast : (((m % (2 : Int) ^ w).toNat % 2 ^ k : Nat) : Int) = 0 := by
+      rw [Int.natCast_mod, Int.toNat_of_nonneg hnn]
+      simpa using hmod_int
+    exact_mod_cast hcast
+  have hzero : (BitVec.ofInt w x &&& BitVec.ofInt w m).toNat = 0 := by
+    rw [BitVec.toNat_and, hx_nat]
+    apply Nat.eq_of_testBit_eq
+    intro i
+    simp only [Nat.testBit_and, Nat.zero_testBit]
+    by_cases hik : i < k
+    · have hmd : 2 ^ k ∣ (BitVec.ofInt w m).toNat := Nat.dvd_of_mod_eq_zero hm_div
+      rcases hmd with ⟨q, hq⟩
+      rw [hq, Nat.mul_comm, ← Nat.shiftLeft_eq, Nat.testBit_shiftLeft]
+      have : ¬(i ≥ k) := by omega
+      simp [this]
+    · have hpow : 2 ^ k ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
+      have hlt : x.toNat < 2 ^ i := Nat.lt_of_lt_of_le hx_lt hpow
+      simp [Nat.testBit_lt_two_pow hlt]
+  simp only [band, hzero]; rfl
+
+/-- XORing a value `d` disjoint from mask `m` before clearing `a & m` still
+clears all `m` bits (`((a ^ d) & !(a & m)) & m = 0`). -/
+theorem band_band_bxor_allOnes_of_band_eq (w : Nat) (h1 d m : Int)
+    (hd : band w d m = 0) :
+    band w (band w (bxor w h1 d) (bxor w (band w h1 m) ((2 : Int) ^ w - 1))) m = 0 := by
+  have hdm : BitVec.ofInt w d &&& BitVec.ofInt w m = 0#w := by
+    apply BitVec.eq_of_toNat_eq
+    simp only [band] at hd
+    change (BitVec.ofInt w d &&& BitVec.ofInt w m).toNat = 0
+    omega
+  change ((BitVec.ofInt w (band w (bxor w h1 d) (bxor w (band w h1 m) ((2 : Int) ^ w - 1))) &&& BitVec.ofInt w m).toNat : Int) = 0
+  rw [ofInt_band, ofInt_bxor, ofInt_bxor, ofInt_band, ofInt_allOnes, BitVec.xor_allOnes]
+  have hres : ((BitVec.ofInt w h1 ^^^ BitVec.ofInt w d) &&& ~~~(BitVec.ofInt w h1 &&& BitVec.ofInt w m)) &&& BitVec.ofInt w m = 0#w := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    have hdi : (BitVec.ofInt w d &&& BitVec.ofInt w m).getLsbD i = false := by
+      rw [hdm]; exact BitVec.getLsbD_zero
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_xor, BitVec.getLsbD_not, BitVec.getLsbD_zero,
+      hi, decide_true, Bool.true_and] at hdi ⊢
+    cases hm_b : (BitVec.ofInt w m).getLsbD i <;>
+    cases hd_b : (BitVec.ofInt w d).getLsbD i <;>
+    cases ha_b : (BitVec.ofInt w h1).getLsbD i <;>
+    simp_all
+  rw [hres]; rfl
+
+/-- 32-bit specialization of `band_band_bxor_allOnes_of_band_eq` for `u32`
+bit-clearing steps (e.g. SysV ELF symbol hashing `((h1 ^ (g >> 24)) & !g) & 0xf0000000 = 0`). -/
+@[simp, grind =] theorem band_band_bxor_allOnes_of_band_eq_32 (h1 d m : Int)
+    (hd : band 32 d m = 0) :
+    band 32 (band 32 (bxor 32 h1 d) (bxor 32 (band 32 h1 m) 4294967295)) m = 0 :=
+  band_band_bxor_allOnes_of_band_eq 32 h1 d m hd
+
+/-- Disjoint low-byte shift right (`shr 32 x 24 < 256`) has zero intersection
+with any mask whose low 8 bits are zero (`m % 256 = 0`). -/
+@[simp, grind =] theorem band_shr24_32_of_mod256 (x m : Int)
+    (hm : m % 256 = 0) :
+    band 32 (shr 32 x 24) m = 0 := by
+  have hx0 : 0 ≤ shr 32 x 24 := shr_nonneg 32 x 24
+  have hxlt : shr 32 x 24 < (2 : Int) ^ 8 := by
+    have hdiv := shr_eq_div 32 (x % (2 : Int) ^ 32) 24
+      (Int.emod_nonneg x (by positivity)) (Int.emod_lt_of_pos x (by positivity))
+    have hbv : BitVec.ofInt 32 x = BitVec.ofInt 32 (x % (2 : Int) ^ 32) := by
+      apply BitVec.eq_of_toNat_eq
+      simp [BitVec.toNat_ofInt]
+    have hshr : shr 32 x 24 = shr 32 (x % (2 : Int) ^ 32) 24 := by
+      simp only [shr, hbv]
+    rw [hshr, hdiv]
+    have hnn := Int.emod_nonneg x (show ((2 : Int) ^ 32) ≠ 0 by decide)
+    have hlt := Int.emod_lt_of_pos x (show (0 : Int) < (2 : Int) ^ 32 by decide)
+    simp only [Int.reduceToNat, Int.reducePow] at hnn hlt ⊢
+    omega
+  exact band_of_lt_pow_mul 32 8 (shr 32 x 24) m hx0 hxlt (by omega) (by simpa using hm)
 
 end Bits
 

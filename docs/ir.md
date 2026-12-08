@@ -206,6 +206,10 @@ expr      ::= (var STRING)
             | (bitop KIND SIGN INT expr expr)                   ; M4, machine bit op
                                                        ; KIND = and|or|xor|shl|shr
                                                        ; SIGN = u|s, INT = width
+                                                       ; (unsigned `!x` lowers to
+                                                       ; `(bitop xor u W x (2^W-1))`;
+                                                       ; signed `!x` lowers to
+                                                       ; `(sub -1 x)`)
 
 triggers  ::= (triggers (trigger expr*)*)              ; preserved from Verus
 

@@ -388,6 +388,25 @@ the function's variable table; it never binds `buf` at the element type.
 Absent root type information is a fail-closed lowering error. This is a
 front-end correspondence rule, not an additional Lean axiom or VCGen rule.
 
+Slice parameters and values (`&[T]` / `&mut [T]`) emit the same physical
+`usize` length range fact (`0 ≤ seqlen s < usizeMod`) as `Vec<T>` at every
+value-introduction site, matching Verus's `vstd::slice` length invariant so
+unbounded-length slice loops (`i < s.len() ==> i + 1 < usizeMod`) verify
+without artificial caller bounds (guarded by c283/c284).
+
+## Bitwise complement (`!x`)
+
+Verus's `UnaryOp::BitNot` has two modes: `BitNot(None)` for signed/unbounded
+integers (`-x - 1`) and `BitNot(Some(w))` for unsigned width-`w` integers
+(complement modulo `2^w`). The adapter lowers `BitNot(None)` directly to
+`(-1) - x` and `BitNot(Some(Width(w)))` (for `w ∈ {8, 16, 32, 64, 128}`, or
+pinned `ArchWordSize`) to `(bitop xor u w x (2^w - 1))` using the existing
+`Vermilion.Bits.bxor` (`BitVec w`) definition; unpinned `usize` (`Either32Or64`)
+fails closed because `!0usize` depends on word width. All Lean-side bit-vector
+identities (`shl_eq_mul`, `bor_shl_eq_add`, `bxor_allOnes_eq_sub`,
+`band_bxor_allOnes_*`, `band_of_lt_pow_mul`) are kernel-checked theorems in
+`Vermilion.Bits` with zero added axioms (guarded by c279–c282).
+
 ## `Vec::pop` / `Seq::subrange` (contiguous slices)
 
 `v.pop()` uses vstd's contract: it returns `Option<T>` and, in the nonempty

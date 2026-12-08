@@ -683,6 +683,13 @@ fn type_facts_rec(
     // literal), plus the element facts a Seq carries.
     if let TypX::Primitive(vir::ast::Primitive::Slice, typs) = undecorate(typ) {
         if typs.len() == 1 {
+            // A slice's view is physically bounded: its length fits `usize`
+            // (matching `Vec` below and Verus's `vstd::slice` length invariant,
+            // so `i + 1` overflow checks against `i < s.len()` are provable).
+            let mut all = vec![range_proposition(
+                &usize_range(),
+                Expr::SeqLen(Box::new(subject.clone())),
+            )];
             let facts = type_facts_rec(
                 ctx,
                 &typs[0],
@@ -700,11 +707,13 @@ fn type_facts_rec(
                 ),
             );
             let trigger = Expr::SeqIndex(Box::new(subject.clone()), Box::new(var.clone()));
-            return Ok(
-                quantified_fact(Binder::new(bound.clone(), Ty::Int), guard, trigger, facts)
-                    .into_iter()
-                    .collect(),
-            );
+            all.extend(quantified_fact(
+                Binder::new(bound.clone(), Ty::Int),
+                guard,
+                trigger,
+                facts,
+            ));
+            return Ok(all);
         }
     }
     if let TypX::Primitive(vir::ast::Primitive::Array, typs) = undecorate(typ) {
@@ -2716,6 +2725,58 @@ fn lower_exp_impl(ctx: ExpCtx<'_>, env: &Env, exp: &Exp) -> Result<Expr, String>
         // `verus_builtin::{add,sub,mul}` calls.
         ExpX::Unary(UnaryOp::Clip { range, .. }, operand) => {
             lower_clip(range, lower_exp(ctx, env, operand)?)
+        }
+        // Bitwise complement (`!x`):
+        // - `BitNot(None)` is Verus's signed/unbounded complement (`-x - 1`).
+        // - `BitNot(Some(w))` is Verus's unsigned `w`-bit complement, exact as
+        //   `bxor w x (2^w - 1)` in Lean's `Vermilion.Bits` over `BitVec w`.
+        //   Unpinned `ArchWordSize` (`usize` without `global size_of usize`)
+        //   fails closed because `!0usize` depends on word width.
+        ExpX::Unary(UnaryOp::BitNot(width_opt), operand) => {
+            let value = lower_exp(ctx, env, operand)?;
+            match width_opt {
+                None => Ok(Expr::binary(
+                    BinOp::Sub,
+                    Expr::Int("-1".to_owned()),
+                    value,
+                )),
+                Some(vir::ast::IntegerTypeBitwidth::Width(bits)) => {
+                    let mask = match *bits {
+                        8 | 16 | 32 | 64 => ((1u128 << *bits) - 1).to_string(),
+                        128 => u128::MAX.to_string(),
+                        other => {
+                            return Err(format!(
+                                "unsupported BitNot bitwidth {other}"
+                            ));
+                        }
+                    };
+                    Ok(Expr::BitOp(
+                        BitOpKind::Xor,
+                        false,
+                        *bits,
+                        Box::new(value),
+                        Box::new(Expr::Int(mask)),
+                    ))
+                }
+                Some(vir::ast::IntegerTypeBitwidth::ArchWordSize) => match arch_word_bits() {
+                    Some(bits @ (32 | 64)) => {
+                        let mask = ((1u128 << bits) - 1).to_string();
+                        Ok(Expr::BitOp(
+                            BitOpKind::Xor,
+                            false,
+                            bits,
+                            Box::new(value),
+                            Box::new(Expr::Int(mask)),
+                        ))
+                    }
+                    _ => Err(
+                        "unsupported BitNot on usize: its meaning depends on the architecture \
+                         word size, which this crate does not pin (`global size_of usize == 8;` \
+                         pins it)"
+                            .to_owned(),
+                    ),
+                },
+            }
         }
         ExpX::Unary(other, _) => Err(format!("unsupported SST unary operator {other:?}")),
         // Spec-level let bindings (e.g. introduced for casts in `ensures`)

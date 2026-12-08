@@ -299,13 +299,15 @@ elab "vrml_scalar_saturate" : tactic => do
   evalTactic (← `(tactic| vrml_norm))
   evalTactic (← `(tactic| try casesm* _ ∧ _))
   -- bit↔arithmetic bridge (issue #35 / DL4): with operand ranges now in
-  -- context, logical shifts rewrite to divisions by a power of two —
-  -- which the final omega handles natively. The literal `toNat`/`pow`
-  -- simprocs fold the divisor to a numeral. Conditional on the range
-  -- hypotheses via the omega discharger, so it fires exactly where the
-  -- context proves the operand in range (including `Seq.index` operands).
+  -- context, logical shifts, disjoint bit-range ORs, and unsigned bitwise
+  -- complements rewrite to linear arithmetic — which the final omega handles
+  -- natively. The literal `toNat`/`pow` simprocs fold shift widths to numerals.
+  -- Conditional on the range hypotheses via the omega discharger, so they fire
+  -- exactly where the context proves the operands in range.
   evalTactic (← `(tactic|
     try simp (disch := omega) only [Vermilion.Bits.shr_eq_div,
+      Vermilion.Bits.bor_shl_eq_add, Vermilion.Bits.shl_eq_mul,
+      Vermilion.Bits.bxor_allOnes_eq_sub, Vermilion.Bits.bxor_mask_eq_sub,
       Int.reduceToNat, Int.reducePow] at *))
   if (← getUnsolvedGoals).isEmpty then return
   -- pass 3: bound exactly the products that occur in the goal or a
@@ -543,7 +545,8 @@ elab "vrml_ladder" : tactic => do
     -- Classical conditionals guarded by arithmetic (spec-fn `match`
     -- desugaring): split every ite, close each branch by simp (variant
     -- predicates/accessors reduce) or by the arithmetic contradiction.
-    ("split_ifs", rungBudget, ← `(tactic| (split_ifs <;> simp_all <;> try omega))),
+    ("split_ifs", rungBudget,
+      ← `(tactic| (intros; split_ifs <;> simp_all <;> first | omega | grind))),
     -- The same split when the conditionals live in HYPOTHESES — branch
     -- joins of `?`/`checked_*` chains arrive as nested `iteP` facts about
     -- a call result (percolator withdrawal, dalek-lite DL5). Splitting

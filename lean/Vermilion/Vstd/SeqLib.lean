@@ -290,6 +290,25 @@ non-empty: the termination goal of `decreases s.len()` recursion through
   simp only [dropLast]
   rw [index_subrange s 0 (s.len - 1) i (by omega) low (by omega)]; simp
 
+/-- Dropping the last element of a nonempty subrange `[i, j)` yields `[i, j - 1)`. -/
+@[simp, grind =] theorem dropLast_subrange (s : Seq α) (i j : Int)
+    (low : 0 ≤ i) (order : i < j) (high : j ≤ s.len) :
+    (s.subrange i j).dropLast = s.subrange i (j - 1) := by
+  have hl := len_nonneg s
+  simp only [dropLast, subrange, len] at high ⊢
+  simp only [Int.toNat_zero, List.drop_zero, List.length_take, List.length_drop, List.take_take]
+  congr 1
+  omega
+
+/-- The last element of a nonempty subrange `[i, j)` is `s.index (j - 1)`. -/
+@[simp, grind =] theorem last_subrange [Inhabited α] (s : Seq α) (i j : Int)
+    (low : 0 ≤ i) (order : i < j) (high : j ≤ s.len) :
+    (s.subrange i j).last = s.index (j - 1) := by
+  simp only [last]
+  rw [len_subrange s i j low (by omega) high]
+  rw [index_subrange s i j (j - i - 1) low (by omega) (by omega)]
+  congr 1; omega
+
 /-- vstd's `drop_last_distributes_over_add`: `(a + b).drop_last = a +
 b.drop_last` when `b` is nonempty. -/
 theorem dropLast_add (a b : Seq α) (h : 0 < b.len) :

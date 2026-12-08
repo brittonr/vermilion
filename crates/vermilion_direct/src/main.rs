@@ -38,17 +38,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args().skip(1);
     let mut export_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut module_filters: Vec<String> = Vec::new();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--out" => {
                 let value = arguments.next().ok_or("--out requires a path argument")?;
                 out_path = Some(PathBuf::from(value));
             }
+            "--module" => {
+                let value = arguments
+                    .next()
+                    .ok_or("--module requires a module path argument")?;
+                module_filters.push(value);
+            }
             _ => export_path = Some(PathBuf::from(argument)),
         }
     }
-    let export_path =
-        export_path.ok_or("usage: vermilion_direct <vir-export.bin> [--out <ir.sexp>]")?;
+    let export_path = export_path
+        .ok_or("usage: vermilion_direct <vir-export.bin> [--out <ir.sexp>] [--module <mod>]...")?;
     let out_path = out_path.unwrap_or_else(|| {
         // .vermilion/<stem>-vir.bin -> .vermilion/<stem>-ir.sexp
         let stem = export_path
@@ -68,10 +75,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vir::ast::ArchWordBits::Either32Or64 => None,
     });
     let middle_output = middle::function_ssts(&export)?;
+    let selected: Vec<&vir::sst::FunctionSst> = if module_filters.is_empty() {
+        middle_output.checked.iter().collect()
+    } else {
+        let matched: Vec<&vir::sst::FunctionSst> = middle_output
+            .checked
+            .iter()
+            .filter(|function| {
+                let Some(owning) = &function.x.owning_module else {
+                    return false;
+                };
+                let joined = owning
+                    .segments
+                    .iter()
+                    .map(|segment| segment.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                module_filters.iter().any(|filter| {
+                    let normalized = filter.trim_start_matches("crate::");
+                    joined == normalized || joined.starts_with(&format!("{normalized}::"))
+                })
+            })
+            .collect();
+        if matched.is_empty() {
+            return Err(format!(
+                "no verified functions matched --module filter(s): {}",
+                module_filters.join(", ")
+            )
+            .into());
+        }
+        matched
+    };
     let registry = lower::SpecRegistry::new();
     let mut views = Vec::new();
     let mut refused = Vec::new();
-    for function in &middle_output.checked {
+    for function in selected {
         if std::env::var("VERMILION_TRACE_FUNCTIONS").is_ok() {
             eprintln!("[vermilion-trace] lowering {:?}", function.x.name);
         }
