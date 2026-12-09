@@ -135,13 +135,6 @@ private theorem mem_filter (s : Seq α) (p : α → Prop) (x : α) :
     x ∈ (s.filter p : List α) ↔ x ∈ (s : List α) ∧ p x := by
   simp [filter]
 
-/-- An in-range element is a member. -/
-private theorem index_mem [Inhabited α] (s : Seq α) (i : Int)
-    (low : 0 ≤ i) (high : i < s.len) : s.index i ∈ (s : List α) := by
-  have hb : i.toNat < s.length := by simp only [len] at high; omega
-  simp only [index, if_pos low, List.getD_eq_getElem s default hb]
-  exact List.getElem_mem hb
-
 /-- vstd `lemma_filter_len`: filtering cannot grow a sequence. -/
 @[simp] theorem len_filter_le (s : Seq α) (p : α → Prop) :
     (s.filter p).len ≤ s.len := by
@@ -453,6 +446,39 @@ element, above `i` shifted by one. -/
   · rw [if_neg (by omega), if_neg (by omega), index_add_right _ _ k (by rw [hp]; omega), hp,
       index_subrange s i s.len (k - (i + 1)) low (by omega) (by omega)]
     congr 1; omega
+
+/-- `dropLast` preserves any elementwise predicate unconditionally. -/
+theorem forall_index_dropLast [Inhabited α] {s : Seq α} {P : α → Prop}
+    (h : ∀ i : Int, (0 ≤ i ∧ i < s.len) → P (s.index i)) :
+    ∀ i : Int, (0 ≤ i ∧ i < s.dropLast.len) → P (s.dropLast.index i) :=
+  forall_index_subrange h 0 (s.len - 1)
+
+/-- `dropFirst` preserves any elementwise predicate unconditionally. -/
+theorem forall_index_dropFirst [Inhabited α] {s : Seq α} {P : α → Prop}
+    (h : ∀ i : Int, (0 ≤ i ∧ i < s.len) → P (s.index i)) :
+    ∀ i : Int, (0 ≤ i ∧ i < s.dropFirst.len) → P (s.dropFirst.index i) :=
+  forall_index_subrange h 1 s.len
+
+/-- `remove` preserves any elementwise predicate unconditionally. -/
+theorem forall_index_remove [Inhabited α] {s : Seq α} {P : α → Prop}
+    (h : ∀ i : Int, (0 ≤ i ∧ i < s.len) → P (s.index i)) (k : Int) :
+    ∀ i : Int, (0 ≤ i ∧ i < (s.remove k).len) → P ((s.remove k).index i) :=
+  forall_index_add (forall_index_subrange h 0 k) (forall_index_subrange h (k + 1) s.len)
+
+/-- `insert` preserves any elementwise predicate unconditionally when `P a`. -/
+theorem forall_index_insert [Inhabited α] {s : Seq α} {a : α} {P : α → Prop}
+    (h : ∀ i : Int, (0 ≤ i ∧ i < s.len) → P (s.index i)) (ha : P a) (k : Int) :
+    ∀ i : Int, (0 ≤ i ∧ i < (s.insert k a).len) → P ((s.insert k a).index i) :=
+  forall_index_add (forall_index_push (forall_index_subrange h 0 k) ha)
+    (forall_index_subrange h k s.len)
+
+/-- `filter` preserves any elementwise predicate unconditionally. -/
+theorem forall_index_filter [Inhabited α] {s : Seq α} {q P : α → Prop}
+    (h : ∀ i : Int, (0 ≤ i ∧ i < s.len) → P (s.index i)) :
+    ∀ i : Int, (0 ≤ i ∧ i < (s.filter q).len) → P ((s.filter q).index i) := by
+  rw [forall_index_iff_forall_mem] at h ⊢
+  intro x hx
+  exact h x ((mem_filter s q x).mp hx).1
 
 end Seq
 

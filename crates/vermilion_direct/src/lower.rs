@@ -101,6 +101,21 @@ fn arch_word_bits() -> Option<u32> {
     ARCH_WORD_BITS.get().copied().flatten()
 }
 
+/// If `typ` is a sequence-like type (`Seq<T>`, `Vec<T>`, `[T]`, `[T; N]`),
+/// return its element type `T`.
+fn seq_element_type(typ: &Typ) -> Option<&Typ> {
+    match undecorate(typ) {
+        TypX::Primitive(vir::ast::Primitive::Slice, typs) if typs.len() == 1 => Some(&typs[0]),
+        TypX::Primitive(vir::ast::Primitive::Array, typs) if typs.len() == 2 => Some(&typs[0]),
+        TypX::Datatype(vir::ast::Dt::Path(path), type_args, _)
+            if (is_vstd_seq(path) || is_alloc_vec(path)) && !type_args.is_empty() =>
+        {
+            Some(&type_args[0])
+        }
+        _ => None,
+    }
+}
+
 /// Range constraint carried by an integer type, if any.
 fn range_constraint(typ: &Typ) -> Option<RangeConstraint> {
     match undecorate(typ) {
@@ -1019,27 +1034,46 @@ fn register_spec_fn_as(
     // `Statement::Reveal`). `Revealed { visibility }` module scoping is
     // treated as visible — a single-crate approximation.
     let visible = !matches!(function.x.opaqueness, vir::ast::Opaqueness::Opaque);
-    // Typing facts of the parameters (`nat`, machine widths) that the Int
-    // embedding erases from the binder types; the Lean side needs them in
-    // the recursive guard for the decrease to be provable at all.
-    let param_ranges = function
-        .x
-        .pars
-        .iter()
-        .filter_map(|parameter| {
-            // An instance's parameter types are the substituted ones.
-            let typ = match instance {
-                Some(_) => resolve_typ(decl_ctx, &parameter.x.typ),
-                None => parameter.x.typ.clone(),
+    // Typing facts of the parameters (`nat`, machine widths, and element-range
+    // facts for `Seq<uN>`/`Seq<iN>`/`Seq<nat>` and slices/arrays/Vecs) that
+    // the Int embedding erases from the binder types; the Lean side needs them
+    // in the recursive guard for the decrease to be provable at all.
+    let mut param_ranges = Vec::new();
+    for parameter in function.x.pars.iter() {
+        // An instance's parameter types are the substituted ones.
+        let typ = match instance {
+            Some(_) => resolve_typ(decl_ctx, &parameter.x.typ),
+            None => parameter.x.typ.clone(),
+        };
+        let subject = Expr::Var(parameter.x.name.0.to_string());
+        if let Some(constraint) = range_constraint(&typ) {
+            param_ranges.push(range_proposition(&constraint, subject));
+        } else if let Some(elem_typ) = seq_element_type(&typ) {
+            let elem_typ = match instance {
+                Some(_) => resolve_typ(decl_ctx, elem_typ),
+                None => elem_typ.clone(),
             };
-            range_constraint(&typ).map(|constraint| {
-                range_proposition(
-                    &constraint,
-                    Expr::Var(parameter.x.name.0.to_string()),
-                )
-            })
-        })
-        .collect();
+            if let Some(elem_constraint) = range_constraint(&elem_typ) {
+                let bound = "vrml_i0".to_owned();
+                let var = Expr::Var(bound.clone());
+                let indexed = Expr::SeqIndex(Box::new(subject.clone()), Box::new(var.clone()));
+                let guard = Expr::binary(
+                    BinOp::And,
+                    Expr::binary(BinOp::Le, Expr::Int("0".into()), var.clone()),
+                    Expr::binary(BinOp::Lt, var, Expr::SeqLen(Box::new(subject))),
+                );
+                let trigger = indexed.clone();
+                if let Some(q) = quantified_fact(
+                    Binder::new(bound, Ty::Int),
+                    guard,
+                    trigger,
+                    vec![range_proposition(&elem_constraint, indexed)],
+                ) {
+                    param_ranges.push(q);
+                }
+            }
+        }
+    }
     let view = SpecFnView {
         id: id.clone(),
         span: span(&function.span),

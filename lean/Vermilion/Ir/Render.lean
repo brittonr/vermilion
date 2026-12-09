@@ -439,7 +439,8 @@ visibility channel, so a hidden (`#[verifier::opaque]`, un-`reveal`ed)
 definition stays invisible to every ladder rung, matching Verus's
 verdicts. The simp equation applied through the list is the
 per-occurrence ground defining equation of the no-fuel design. -/
-def renderSpecFn (specFn : SpecFn) (forceClassical : Bool := false) :
+def renderSpecFn (specFn : SpecFn) (forceClassical : Bool := false)
+    (decHelpers : Array String := #[]) :
     String := Id.run do
   -- `noncomputable` only when the body forces it (a possibly-zero
   -- `ediv`/`emod`) — otherwise generated code stays plain (user directive
@@ -530,10 +531,12 @@ def renderSpecFn (specFn : SpecFn) (forceClassical : Bool := false) :
     -- `Int.emod_lt_of_pos` — `omega` cannot bound `a % b` by a VARIABLE
     -- `b`; and a `natClip`ped measure (`binomial (natClip (n-1)) …`)
     -- surfaces an `iteP` the ladder splits before finishing with `omega`.
+    let helperList := String.intercalate ", " decHelpers.toList
+    let decSeqTactic := s!"(vrml_decreasing_seq [{helperList}])"
     out := out ++
-      "decreasing_by all_goals first | omega | (simp_all; omega) | \
+      s!"decreasing_by all_goals first | omega | (simp_all; omega) | \
 (simp_all; exact ⟨Int.emod_lt_of_pos _ (by omega), by omega⟩) | \
-(simp_all [Vermilion.iteP]; split_ifs <;> omega) | simp_all\n"
+(simp_all [Vermilion.iteP]; split_ifs <;> omega) | {decSeqTactic} | simp_all\n"
   return out
 
 /-- Header of every generated module: imports plus linter silencing.
@@ -599,14 +602,37 @@ def renderSpecsSection (datatypes : Array DataView) (specFns : Array SpecFn) :
     out := out ++ renderDatatype data
   let classical := classicalClosure specFns
   let force := fun (specFn : SpecFn) => classical.contains specFn.id.qualified
+  -- Collect transitive non-recursive visible helper spec fns already emitted
+  -- before a recursive group so `vrml_decreasing_seq` can unfold them (e.g.
+  -- `spec_u32_le` / `spec_align4`) during termination proofs.
+  let mut emittedNonRec : Array SpecFn := #[]
+  let decHelpersFor (available : Array SpecFn) (specFn : SpecFn) : Array String := Id.run do
+    if !specFn.isRecursive then return #[]
+    let mut seen : Array String := #[]
+    let mut order : Array String := #[]
+    let mut frontier : Array String := specFn.body.applies
+    for m in specFn.decreases do
+      frontier := frontier ++ m.applies
+    while !frontier.isEmpty do
+      let q := frontier.back!
+      frontier := frontier.pop
+      if seen.contains q then continue
+      seen := seen.push q
+      if let some callee := available.find? (·.id.qualified == q) then
+        order := order.push q
+        frontier := frontier ++ callee.body.applies
+    return order
   for group in specFnGroups specFns do
     if group.size == 1 then
       let specFn := specFns[group[0]!]!
-      out := out ++ renderSpecFn specFn (force specFn) ++ "\n"
+      out := out ++ renderSpecFn specFn (force specFn) (decHelpersFor emittedNonRec specFn) ++ "\n"
+      if specFn.visible && !specFn.isRecursive && !specFn.uninterpreted then
+        emittedNonRec := emittedNonRec.push specFn
     else
       out := out ++ "mutual\n"
       for j in group do
-        out := out ++ renderSpecFn specFns[j]! (force specFns[j]!) ++ "\n"
+        let specFn := specFns[j]!
+        out := out ++ renderSpecFn specFn (force specFn) (decHelpersFor emittedNonRec specFn) ++ "\n"
       out := out ++ "end\n\n"
   return out
 

@@ -295,6 +295,97 @@ theorem subrange_add_subrange (s : Seq α) (i j k : Int)
     rw [List.drop_drop]; congr 1; omega
   rw [hsplit, List.take_add, hdrop]
 
+/-- An in-range element is a member of the underlying list. -/
+theorem index_mem [Inhabited α] (s : Seq α) (i : Int)
+    (low : 0 ≤ i) (high : i < s.len) : s.index i ∈ (s : List α) := by
+  have hb : i.toNat < s.length := by simp only [len] at high; omega
+  simp only [index, if_pos low, List.getD_eq_getElem s default hb]
+  exact List.getElem_mem hb
+
+/-- Universal quantification over in-range `Seq.index` positions is equivalent
+to membership quantification over the underlying `List`. -/
+theorem forall_index_iff_forall_mem [Inhabited α] (s : Seq α) (P : α → Prop) :
+    (∀ i : Int, (0 ≤ i ∧ i < s.len) → P (s.index i)) ↔ (∀ x ∈ (s : List α), P x) := by
+  constructor
+  · intro h x hx
+    obtain ⟨n, hn, rfl⟩ := List.mem_iff_getElem.mp hx
+    have h0 : (0 : Int) ≤ (n : Int) := Int.natCast_nonneg n
+    have hlt : (n : Int) < s.len := by simp only [len]; exact_mod_cast hn
+    have hp := h n ⟨h0, hlt⟩
+    simpa only [index, if_pos h0, Int.toNat_natCast, List.getD_eq_getElem s default hn] using hp
+  · intro h i ⟨hi0, hilt⟩
+    exact h _ (index_mem s i hi0 hilt)
+
+/-- Computable 0-axiom `Decidable` instance for bounded element-range
+quantifiers over a finite `Seq`, matching the shape emitted for `Seq<uN>` /
+`Seq<iN>` / `Seq<nat>` parameter invariants. -/
+def decidableForallIndex [Inhabited α] (s : Seq α) (P : α → Prop) [DecidablePred P] :
+    Decidable (∀ i : Int, (0 ≤ i ∧ i < s.len) → P (s.index i)) :=
+  decidable_of_iff (∀ x ∈ (s : List α), P x) (forall_index_iff_forall_mem s P).symm
+
+/-- Every element predicate holds vacuously on the empty sequence. -/
+theorem forall_index_empty [Inhabited α] (P : α → Prop) :
+    ∀ i : Int, (0 ≤ i ∧ i < (empty : Seq α).len) → P ((empty : Seq α).index i) :=
+  (forall_index_iff_forall_mem empty P).mpr (by simp [empty])
+
+/-- Any elementwise predicate on `s` transfers unconditionally to `s.subrange a b`. -/
+theorem forall_index_subrange [Inhabited α] {s : Seq α} {P : α → Prop}
+    (h : ∀ i : Int, (0 ≤ i ∧ i < s.len) → P (s.index i)) (a b : Int) :
+    ∀ i : Int, (0 ≤ i ∧ i < (s.subrange a b).len) → P ((s.subrange a b).index i) := by
+  rw [forall_index_iff_forall_mem] at h ⊢
+  intro x hx
+  exact h x (List.mem_of_mem_drop (List.mem_of_mem_take hx))
+
+/-- Pushing an element satisfying `P` onto a sequence whose elements satisfy `P`
+preserves the elementwise predicate unconditionally. -/
+theorem forall_index_push [Inhabited α] {s : Seq α} {x : α} {P : α → Prop}
+    (hs : ∀ i : Int, (0 ≤ i ∧ i < s.len) → P (s.index i)) (hx : P x) :
+    ∀ i : Int, (0 ≤ i ∧ i < (s.push x).len) → P ((s.push x).index i) := by
+  rw [forall_index_iff_forall_mem] at hs ⊢
+  intro y hy
+  rcases List.mem_append.mp hy with h1 | h2
+  · exact hs y h1
+  · rw [List.mem_singleton.mp h2]; exact hx
+
+/-- Updating a slot with a value satisfying `P` preserves the elementwise
+predicate unconditionally (for all `k : Int`). -/
+theorem forall_index_update [Inhabited α] {s : Seq α} {x : α} {P : α → Prop}
+    (hs : ∀ i : Int, (0 ≤ i ∧ i < s.len) → P (s.index i)) (hx : P x) (k : Int) :
+    ∀ i : Int, (0 ≤ i ∧ i < (s.update k x).len) → P ((s.update k x).index i) := by
+  rw [forall_index_iff_forall_mem] at hs ⊢
+  intro y hy
+  unfold update at hy
+  split at hy
+  · rcases List.mem_or_eq_of_mem_set hy with h1 | rfl
+    · exact hs y h1
+    · exact hx
+  · exact hs y hy
+
+/-- Concatenating two sequences whose elements satisfy `P` preserves `P`. -/
+theorem forall_index_add [Inhabited α] {a b : Seq α} {P : α → Prop}
+    (ha : ∀ i : Int, (0 ≤ i ∧ i < a.len) → P (a.index i))
+    (hb : ∀ i : Int, (0 ≤ i ∧ i < b.len) → P (b.index i)) :
+    ∀ i : Int, (0 ≤ i ∧ i < (a.add b).len) → P ((a.add b).index i) := by
+  rw [forall_index_iff_forall_mem] at ha hb ⊢
+  intro y hy
+  rcases List.mem_append.mp hy with h1 | h2
+  · exact ha y h1
+  · exact hb y h2
+
+/-- A constant `Seq.fill n x` satisfies `P` at every in-range index when `P x`. -/
+theorem forall_index_fill [Inhabited α] {x : α} {P : α → Prop}
+    (hx : P x) (n : Int) :
+    ∀ i : Int, (0 ≤ i ∧ i < (fill n x).len) → P ((fill n x).index i) := by
+  intro i ⟨h0, hlt⟩
+  have hn : 0 ≤ n := by
+    by_contra h
+    have hz : n.toNat = 0 := by omega
+    simp only [fill, new, len, hz, List.range_zero, List.map_nil, List.length_nil] at hlt
+    omega
+  rw [len_fill n x hn] at hlt
+  rw [index_fill n x i h0 hlt]
+  exact hx
+
 end Seq
 
 end Vermilion
