@@ -313,8 +313,8 @@ is computable (it takes the condition's `Decidable` instance) and
 nonzero-literal division renders to native `/`/`%`, so neither forces
 it. -/
 partial def Expr.needsClassical : Expr → Bool
-  | .binary .ediv _ (.int v) => v == 0
-  | .binary .emod _ (.int v) => v == 0
+  | .binary .ediv lhs (.int v) => v == 0 || lhs.needsClassical
+  | .binary .emod lhs (.int v) => v == 0 || lhs.needsClassical
   | .binary .ediv _ _ | .binary .emod _ _ => true
   | .ite c t f => c.needsClassical || t.needsClassical || f.needsClassical
   | .binary _ lhs rhs => lhs.needsClassical || rhs.needsClassical

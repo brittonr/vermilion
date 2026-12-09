@@ -690,6 +690,12 @@ def inUnsignedRange (bits : Nat) (x : Int) : Prop :=
 def inSignedRange (bits : Nat) (x : Int) : Prop :=
   -(2 ^ (bits - 1) : Nat) ≤ x ∧ x < 2 ^ (bits - 1)
 
+instance (bits : Nat) (x : Int) : Decidable (inUnsignedRange bits x) :=
+  inferInstanceAs (Decidable (0 ≤ x ∧ x < 2 ^ bits))
+
+instance (bits : Nat) (x : Int) : Decidable (inSignedRange bits x) :=
+  inferInstanceAs (Decidable (-(2 ^ (bits - 1) : Nat) ≤ x ∧ x < 2 ^ (bits - 1)))
+
 /- `grind` may unfold the range predicates: quantified contract facts
 (exec-closure contracts, container element facts) carry range guards
 that e-matching must discharge at instantiation time. -/

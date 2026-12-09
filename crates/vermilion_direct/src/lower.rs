@@ -7147,8 +7147,43 @@ impl Lowering<'_> {
                             .borrow_mut()
                             .insert(destination.clone(), returned);
                     }
-                    let ret_exp = lower_exp(self.ctx, &self.env, ret_exp)?;
-                    self.env.insert(destination, ret_exp);
+                    let ret_val = lower_exp(self.ctx, &self.env, ret_exp)?;
+                    // When a pure datatype-valued `match`/`if` reaches return position,
+                    // lower it as a fresh join binder + `Statement::Branch` tree rather
+                    // than substituting the `Expr::Ite` tree into every mention of the
+                    // return binder in `ensures`. This prevents exponential duplication
+                    // across `match res { ... }` postconditions and avoids demanding
+                    // `Decidable` evidence for Rust `bool` branch guards (issue #48).
+                    if matches!(ret_val, Expr::Ite(..)) {
+                        if let Ok(ty @ Ty::Data(..)) = binder_type(self.ctx, &ret_exp.typ) {
+                            fn lower_ite_into_branch(dest: &Expr, expr: Expr) -> Vec<Statement> {
+                                match expr {
+                                    Expr::Ite(cond, then_expr, else_expr) => {
+                                        vec![Statement::Branch {
+                                            condition: *cond,
+                                            then_branch: lower_ite_into_branch(dest, *then_expr),
+                                            else_branch: lower_ite_into_branch(dest, *else_expr),
+                                        }]
+                                    }
+                                    leaf => vec![Statement::Assume(Expr::binary(
+                                        BinOp::Eq,
+                                        dest.clone(),
+                                        leaf,
+                                    ))],
+                                }
+                            }
+                            let name = self.fresh_binder_name(&destination.0.to_string());
+                            let join = Expr::Var(name.clone());
+                            self.statements.push(Statement::Fresh(Binder::new(name, ty)));
+                            self.statements
+                                .extend(lower_ite_into_branch(&join, ret_val));
+                            self.env.insert(destination, join);
+                        } else {
+                            self.env.insert(destination, ret_val);
+                        }
+                    } else {
+                        self.env.insert(destination, ret_val);
+                    }
                 }
                 let base_id = assert_id_string(assert_id, "post");
                 let posts = self.post_exps.clone();

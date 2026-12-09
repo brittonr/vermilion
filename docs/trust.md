@@ -839,21 +839,48 @@ audited by `#vrml_audit` against `["propext", "Classical.choice", "Quot.sound"]`
   symbolic 1-var/2-var/curried `Int`/`Seq` quantifier instantiation, loop-step
   induction (`v < bound + 1`), pairwise boundary/trichotomy splits, pure MetaM
   existential witness search (`Exists.intro` + `Iff` splitting under binders),
-  `Vermilion.chooseSpec` modus ponens, 1-constructor struct projection
-  unification (`dsimp`), `Seq.subrange_zero_of_eq_len` / cycle-free `Seq`
+  `Vermilion.chooseSpec` modus ponens (with O(n) α-equivalence matching),
+  1-constructor struct projection unification (`dsimp` across goal and
+  hypotheses), hypothesis-side recursive unfolding (`vrml_unfold_rec_hyps` +
+  dead-branch `exfalso; vrml_fast_omega`), direct-`MetaM` `Omega.omega`
+  (`fastOmegaCloseGoal` with O(1) reflexivity/literal/unbounded-binder fast
+  paths and `.reducible` `chooseSpec` generalization), targeted memoized
+  2-pass `Seq`-simplification (`qsSimpSeq`, collapsing `Seq.len_*` before
+  `Seq.index_*`), non-FVar `chooseSpec` index equality rewriting
+  (`qsRewriteChooseSpecEqs`), 2-level complementary `if/else` fork witness
+  search for `∃` goals (`qsTryExistsForkFastPath`), kernel-checked
+  `congrArg` index equality (`tryCongrIndexEq`), `vrml_emod_mod_of_le`
+  nested-modulo collapse, `Seq.subrange_zero_of_eq_len` / cycle-free `Seq`
   equality rewriting, ordered `bor_shl_eq_add` reduction before `shl_eq_mul` in
   `vrml_scalar_saturate`, capping `split_ifs_hyps`/`datatype_cases` inside
   `vrml_ladder`, and scoping the issue-#51 `vrmlHypCap` guard strictly to
   `nlinarith`/`clip_nlinarith` so >80-hypothesis linear validators still
-  traverse the deterministic rungs safely.
+  traverse the deterministic rungs safely. In `vermilion_direct`, return-position
+  datatype `Expr::Ite` trees (`Result`/`Option`/enums) lower via a fresh join
+  binder and `Statement::Branch` rather than embedding `iteP` over `Prop`
+  guards inside `ensures` (eliminating spurious `evidence_decidable_prop`
+  obligations, issue #48, without changing interactive `Evidence.lean` for
+  explicit `if b` conditionals over `Prop` expressions). In addition,
+  `Vermilion.Prelude` provides computable, 0-axiom
+  `Decidable (inUnsignedRange bits x)` and `Decidable (inSignedRange bits x)`
+  instances for fixed-width parameter guards inside recursive `spec fn`s, and
+  `Vermilion.Ir.Print.Expr.needsClassical` recurses into `lhs` of
+  constant-divisor `ediv`/`emod` so nested `ediv` const-expressions are
+  properly emitted as `noncomputable`.
 - **Guards:** c285/c286 (little-endian `bor`/`shl` byte reconstruction),
   c287/c288 (`Seq` `drop_last`/`last`/`push`/`update`/`subrange`),
   c289/c290 (chained `Result` match joins), c291/c292 (quantified
   sorted `Seq` monotonicity), c293/c294 (`checked_add` `Option`/`ite` loop
   with pairwise non-overlapping invariant), c295/c296 (binary search over
   strictly sorted `Seq` with `usize` midpoint `ediv`/`emod` + trichotomy),
-  c297/c298 (`Iff` + `choose` witness equivalence over `Seq.subrange`), and
+  c297/c298 (`Iff` + `choose` witness equivalence over `Seq.subrange`),
   c299/c300 (recursive `dite` `spec fn` over 1-constructor struct `Seq`),
+  c301/c302 (return-position datatype `if/else` without `Evidence.lean`),
+  c303/c304 (hypothesis-side recursive spec unfolding via `vrml_unfold_rec_hyps`),
+  c305/c306 (multi-`choose` + complementary `if/else` fork `point_in_any` `Iff`),
+  c307/c308 (adjacent `j < pw + 2` step preservation + `vrml_emod_mod_of_le`),
+  and c309/c310 (`Decidable (inUnsignedRange)` in recursive `spec fn` +
+  `needsClassical` nested `ediv` inside `emod`),
   each paired with a fail-closed negative control.
 
 ## What keeps this honest

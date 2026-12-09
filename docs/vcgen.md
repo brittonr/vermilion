@@ -728,12 +728,18 @@ obligation is which defining equations the machine attempt may use — the
   every visible recursive spec fn, so trying them all made a failing
   obligation cost `N + 1` ladders, growing with the crate. When the goal
   applies none of the recursive names, every `rw` is a no-op (it acts on
-  the goal only) and the attempt is the plain `vrml […]`, exactly what
-  the preamble amounted to. `vrml_first` gives each alternative a
+  the goal only) and the attempt is the plain `vrml […]`, except when a
+  **hypothesis** applies one or more visible recursive spec fns: in that
+  case `renderObligation` appends a fallback `vrml_first` arm
+  `(vrml_unfold_rec_hyps [f₁, …]; vrml […])` that copies up to 4 matching
+  non-quantified hypotheses and rewrites each copy once via `rw [f]`
+  (preserving both the folded and one-step-unfolded forms, e.g. to refute a
+  dead overflow branch whose upper bound comes from an unfolded recursive sum
+  in hypotheses). `vrml_first` gives each alternative a
   fresh heartbeat baseline and counts heartbeat exhaustion as that
   alternative's failure (core `first` rethrows it). A shallower depth
-  reveals no definition the full bound does not, so visibility stays as
-  below;
+  or hypothesis-only unfold reveals no definition the visibility set `U` does
+  not, so visibility stays as below;
 - `f ∉ U` (hidden / un-`reveal`ed opaque): no equation, so an obligation that
   needs `f`'s body fails **exactly where Verus fails**.
 

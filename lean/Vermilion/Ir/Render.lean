@@ -250,9 +250,16 @@ def renderObligation (recursiveNames : Array String)
   -- recursive names every unfolding attempt is the plain `vrml` (what the
   -- old no-op preamble amounted to): emit just that.
   let goalApplies := obligation.goal.applies
+  let hypApplies := obligation.hypotheses.foldl (fun acc h => acc ++ h.proposition.applies) #[]
   let unfoldable := bounded.any fun (name, _) => goalApplies.contains name
-  if bounded.isEmpty || !unfoldable then
+  let hypRecNames := (bounded.filter fun (name, _) => hypApplies.contains name).map (·.1)
+  if bounded.isEmpty || (!unfoldable && hypRecNames.isEmpty) then
     out := out ++ s!"  {vrmlCall}\n"
+  else if !unfoldable then
+    let recIds := String.intercalate ", " hypRecNames.toList
+    out := out ++ "  vrml_first\n"
+    out := out ++ s!"    | ({vrmlCall})\n"
+    out := out ++ s!"    | (vrml_unfold_rec_hyps [{recIds}]; {vrmlCall})\n"
   else
     let rounds := bounded.foldl (fun acc (_, n) => acc + n) 0
     let alts := String.intercalate " | " ((bounded.map (·.1)).toList.map
@@ -267,8 +274,13 @@ def renderObligation (recursiveNames : Array String)
     -- obligation by N + 1 (N sums the reveal rounds of every visible
     -- recursive spec fn, so it grows with the crate).
     let shallower := if rounds > 1 then [unfoldTo 1] else []
+    let hypFallback :=
+      if hypRecNames.isEmpty then []
+      else
+        let recIds := String.intercalate ", " hypRecNames.toList
+        [s!"(vrml_unfold_rec_hyps [{recIds}]; {vrmlCall})"]
     out := out ++ "  vrml_first\n"
-    for attempt in [unfoldTo rounds, s!"({vrmlCall})"] ++ shallower do
+    for attempt in [unfoldTo rounds, s!"({vrmlCall})"] ++ shallower ++ hypFallback do
       out := out ++ s!"    | {attempt}\n"
   out := out ++ s!"-- vrml:end {name}\n"
   return out
