@@ -827,17 +827,34 @@ audited by `#vrml_audit` against `["propext", "Classical.choice", "Quot.sound"]`
   `last_subrange_succ`).
 - `Vermilion.Obligations` adds deterministic, kernel-checked ladder rungs and
   fast paths: `vrml_split_ifs_fast` / `vrml_split_ifs_hyps_fast` with O(unique)
-  in-range `emod` collapse (`collapseInRangeEmods`), `datatype_cases` for
+  in-range `emod` collapse (`collapseInRangeEmods`, including symbolic
+  `Vermilion.usizeMod` bounds and positive-divisor `ediv` propagation via
+  kernel-checked `vrml_emod_eq_of_lt`, `ediv_nonneg_of_nonneg_pos`, and
+  `ediv_lt_of_lt_pos`), `vrml_fast_omega` (sound hypothesis weakening that
+  clears `∀`, non-negation `P → Q`, `Iff`/`Exists`, and unrelated bitwise/index
+  disjunctions before `omega`), algebraic `ite`/`dite` accessor collapse
+  (`reduceIteAccessors` via `pred_ite_false_true`/`pred_ite_true_false` and
+  `if_pos`/`if_neg`/`dif_pos`/`dif_neg`), `datatype_cases` for
   2-constructor `Result`/`Option` branch-join chains, `quant_saturate` for
-  symbolic 1-var/2-var/curried `Int`/`Seq` quantifier instantiation and
-  `Vermilion.chooseSpec` modus ponens, ordered `bor_shl_eq_add` reduction
-  before `shl_eq_mul` in `vrml_scalar_saturate`, and scoping the issue-#51
-  `vrmlHypCap` guard strictly to `nlinarith`/`clip_nlinarith` so >80-hypothesis
-  linear validators still traverse the deterministic rungs safely.
+  symbolic 1-var/2-var/curried `Int`/`Seq` quantifier instantiation, loop-step
+  induction (`v < bound + 1`), pairwise boundary/trichotomy splits, pure MetaM
+  existential witness search (`Exists.intro` + `Iff` splitting under binders),
+  `Vermilion.chooseSpec` modus ponens, 1-constructor struct projection
+  unification (`dsimp`), `Seq.subrange_zero_of_eq_len` / cycle-free `Seq`
+  equality rewriting, ordered `bor_shl_eq_add` reduction before `shl_eq_mul` in
+  `vrml_scalar_saturate`, capping `split_ifs_hyps`/`datatype_cases` inside
+  `vrml_ladder`, and scoping the issue-#51 `vrmlHypCap` guard strictly to
+  `nlinarith`/`clip_nlinarith` so >80-hypothesis linear validators still
+  traverse the deterministic rungs safely.
 - **Guards:** c285/c286 (little-endian `bor`/`shl` byte reconstruction),
   c287/c288 (`Seq` `drop_last`/`last`/`push`/`update`/`subrange`),
-  c289/c290 (chained `Result` match joins), and c291/c292 (quantified
-  sorted `Seq` monotonicity), each paired with a fail-closed negative control.
+  c289/c290 (chained `Result` match joins), c291/c292 (quantified
+  sorted `Seq` monotonicity), c293/c294 (`checked_add` `Option`/`ite` loop
+  with pairwise non-overlapping invariant), c295/c296 (binary search over
+  strictly sorted `Seq` with `usize` midpoint `ediv`/`emod` + trichotomy),
+  c297/c298 (`Iff` + `choose` witness equivalence over `Seq.subrange`), and
+  c299/c300 (recursive `dite` `spec fn` over 1-constructor struct `Seq`),
+  each paired with a fail-closed negative control.
 
 ## What keeps this honest
 

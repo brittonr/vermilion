@@ -255,6 +255,11 @@ rules below `grind` closes concatenation goals immediately instead. -/
 @[simp, grind =] theorem subrange_all (s : Seq α) : s.subrange 0 s.len = s := by
   simp [subrange, len]
 
+/-- A prefix subrange `[0, n)` with `n = s.len` is the whole sequence. -/
+theorem subrange_zero_of_eq_len (s : Seq α) (n : Int) (h : n = s.len) :
+    s.subrange 0 n = s := by
+  subst h; exact subrange_all s
+
 /-- Pushing onto a concatenation extends its right part (append
 associativity in `push` clothing). -/
 @[simp] theorem add_push (s1 s2 : Seq α) (x : α) :

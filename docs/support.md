@@ -62,8 +62,9 @@ and case-study reports before generalizing them to a whole crate.
   [examples/m3-datatypes](../examples/m3-datatypes/README.md);
 - quantifiers: `forall`/`exists` as genuine `∀`/`∃` with range guards
   folded in, symbolic `quant_saturate` instantiation for 1-var/2-var/curried
-  `Seq` invariants and `choose` modus ponens (c291–c292); triggers preserved
-  as metadata but not consumed by Lean —
+  `Seq` invariants, loop-step induction, binary-search trichotomy, `Iff`/
+  `choose` witness equivalence, and recursive `dite` struct specs (c291–c300);
+  triggers preserved as metadata but not consumed by Lean —
   [examples/m3-quantifiers](../examples/m3-quantifiers/README.md);
 - spec closures and higher-order spec fns: `spec_fn(T…) -> U` values,
   closures, and application as genuine Lean functions —
