@@ -37,7 +37,7 @@ arithmetic side conditions in cutsat instead, restoring the first rung. -/
     (xs.push x).len = xs.len + 1 := by
   simp [push, len]
 
-@[simp] theorem len_nonneg (xs : Seq α) : 0 ≤ xs.len := by
+@[simp, grind .] theorem len_nonneg (xs : Seq α) : 0 ≤ xs.len := by
   simp [len]
 
 /-- Sequence extensionality through the Vermilion view: equal lengths and
@@ -188,7 +188,7 @@ it has length `j − i` and `index k = index (i + k)`. -/
 def subrange (xs : Seq α) (i j : Int) : Seq α :=
   (xs.drop i.toNat).take (j - i).toNat
 
-@[simp] theorem len_subrange (xs : Seq α) (i j : Int)
+@[simp, grind =] theorem len_subrange (xs : Seq α) (i j : Int)
     (low : 0 ≤ i) (order : i ≤ j) (high : j ≤ xs.len) :
     (xs.subrange i j).len = j - i := by
   simp only [len] at high ⊢
@@ -196,7 +196,7 @@ def subrange (xs : Seq α) (i j : Int) : Seq α :=
   omega
 
 /-- Reading position `k` of a subrange reads position `i + k` of the whole. -/
-@[simp] theorem index_subrange [Inhabited α] (xs : Seq α) (i j k : Int)
+@[simp, grind =] theorem index_subrange [Inhabited α] (xs : Seq α) (i j k : Int)
     (low : 0 ≤ i) (klow : 0 ≤ k) (khigh : k < j - i) :
     (xs.subrange i j).index k = xs.index (i + k) := by
   have hik : 0 ≤ i + k := by omega
@@ -242,17 +242,17 @@ rules below `grind` closes concatenation goals immediately instead. -/
     List.getElem?_append_right (by omega), hidx]
 
 /-- An empty-span subrange is the empty sequence. -/
-@[simp] theorem subrange_none (s : Seq α) (i : Int) : s.subrange i i = empty := by
+@[simp, grind =] theorem subrange_none (s : Seq α) (i : Int) : s.subrange i i = empty := by
   simp [subrange, empty]
 
-@[simp] theorem add_empty (s : Seq α) : s.add empty = s := by
+@[simp, grind =] theorem add_empty (s : Seq α) : s.add empty = s := by
   simp [add, empty]
 
-@[simp] theorem empty_add (s : Seq α) : (empty : Seq α).add s = s := by
+@[simp, grind =] theorem empty_add (s : Seq α) : (empty : Seq α).add s = s := by
   simp [add, empty]
 
 /-- A subrange spanning the whole sequence is the sequence. -/
-@[simp] theorem subrange_all (s : Seq α) : s.subrange 0 s.len = s := by
+@[simp, grind =] theorem subrange_all (s : Seq α) : s.subrange 0 s.len = s := by
   simp [subrange, len]
 
 /-- Pushing onto a concatenation extends its right part (append

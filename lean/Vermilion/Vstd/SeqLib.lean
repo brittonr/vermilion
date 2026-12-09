@@ -270,7 +270,7 @@ theorem filter_lemma [Inhabited α] (s : Seq α) (p : α → Prop) :
   · exact len_filter_le s p
 
 /-- `drop_last` shrinks the length by one (in range). -/
-@[simp] theorem len_dropLast (s : Seq α) (h : 0 < s.len) :
+@[simp, grind =] theorem len_dropLast (s : Seq α) (h : 0 < s.len) :
     s.dropLast.len = s.len - 1 := by
   have := len_nonneg s
   simp only [dropLast]
@@ -279,16 +279,85 @@ theorem filter_lemma [Inhabited α] (s : Seq α) (p : α → Prop) :
 /-- `drop_last` strictly shrinks a sequence a `len == 0` guard has ruled
 non-empty: the termination goal of `decreases s.len()` recursion through
 `s.drop_last()`. -/
-@[simp] theorem len_dropLast_lt (s : Seq α) (h : s.len ≠ 0) :
+@[simp, grind .] theorem len_dropLast_lt (s : Seq α) (h : s.len ≠ 0) :
     s.dropLast.len < s.len := by
   have := len_nonneg s
   rw [len_dropLast s (by omega)]; omega
 
 /-- Indexing `drop_last` below its length reads the base sequence. -/
-@[simp] theorem index_dropLast [Inhabited α] (s : Seq α) (i : Int)
+@[simp, grind =] theorem index_dropLast [Inhabited α] (s : Seq α) (i : Int)
     (low : 0 ≤ i) (high : i < s.len - 1) : s.dropLast.index i = s.index i := by
   simp only [dropLast]
   rw [index_subrange s 0 (s.len - 1) i (by omega) low (by omega)]; simp
+
+/-- Variant of `index_dropLast` with the upper bound stated against `s.dropLast.len`. -/
+@[simp, grind =] theorem index_dropLast_of_lt_len [Inhabited α] (s : Seq α) (i : Int)
+    (low : 0 ≤ i) (high : i < s.dropLast.len) : s.dropLast.index i = s.index i := by
+  have hnn := len_nonneg s
+  have hpos : 0 < s.len := by
+    by_contra h
+    have h0 : s.len = 0 := by omega
+    have hdl : s.dropLast.len = 0 := by
+      simp only [dropLast, subrange, len] at h0 ⊢
+      have : s.length = 0 := by omega
+      simp [this]
+    omega
+  rw [len_dropLast s hpos] at high
+  exact index_dropLast s i low high
+
+/-- Dropping the last element of a pushed sequence recovers the original sequence. -/
+@[simp, grind =] theorem dropLast_push (s : Seq α) (x : α) :
+    (s.push x).dropLast = s := by
+  simp only [dropLast, push, subrange, len, List.length_append, List.length_singleton,
+    Int.toNat_zero, List.drop_zero]
+  have h : (((s.length + 1 : Nat) : Int) - 1 - 0).toNat = s.length := by omega
+  rw [h, List.take_left]
+
+/-- The last element of a pushed sequence is the pushed element. -/
+@[simp, grind =] theorem last_push [Inhabited α] (s : Seq α) (x : α) :
+    (s.push x).last = x := by
+  simp only [last, len_push]
+  have h : s.len + 1 - 1 = s.len := by omega
+  rw [h, index_push_last]
+
+/-- Updating the last element of a nonempty sequence does not change `drop_last`. -/
+@[simp, grind =] theorem dropLast_update_last (s : Seq α) (x : α) (h : 0 < s.len) :
+    (s.update (s.len - 1) x).dropLast = s.dropLast := by
+  have hge : (0 : Int) ≤ s.len - 1 := by omega
+  have hlen : 0 < s.length := by simpa [len] using h
+  have hupd : s.update (s.len - 1) x = s.set (s.length - 1) x := by
+    simp only [update, if_pos hge]
+    congr 1
+    simp only [len]; omega
+  rw [dropLast, dropLast, len_update, hupd, subrange, subrange]
+  simp only [len, Int.toNat_zero, List.drop_zero]
+  have htake : (((s.length : Int) - 1) - 0).toNat = s.length - 1 := by omega
+  rw [htake]
+  apply List.ext_getElem
+  · simp [List.length_take, List.length_set]
+  · intro k hk1 hk2
+    simp only [List.length_take, List.length_set] at hk1
+    have hlt : k < s.length - 1 := by omega
+    rw [List.getElem_take, List.getElem_take, List.getElem_set_ne (by omega)]
+
+/-- Updating the last element of a nonempty sequence sets `last` to the new value. -/
+@[simp, grind =] theorem last_update_last [Inhabited α] (s : Seq α) (x : α) (h : 0 < s.len) :
+    (s.update (s.len - 1) x).last = x := by
+  simp only [last, len_update]
+  exact index_update_same s (s.len - 1) x (by omega) (by omega)
+
+/-- Updating an element at `k ≥ j` leaves the prefix subrange `[0, j)` unchanged. -/
+@[simp, grind =] theorem subrange_zero_update_of_ge (s : Seq α) (j k : Int) (x : α)
+    (hj0 : 0 ≤ j) (hjk : j ≤ k) :
+    (s.update k x).subrange 0 j = s.subrange 0 j := by
+  have hk0 : 0 ≤ k := by omega
+  simp only [subrange, update, hk0, if_true, Int.toNat_zero, List.drop_zero]
+  apply List.ext_getElem
+  · simp [List.length_take, List.length_set]
+  · intro m hm1 hm2
+    simp only [List.length_take, List.length_set] at hm1
+    have hlt : m < (j - 0).toNat := by omega
+    rw [List.getElem_take, List.getElem_take, List.getElem_set_ne (by omega)]
 
 /-- Dropping the last element of a nonempty subrange `[i, j)` yields `[i, j - 1)`. -/
 @[simp, grind =] theorem dropLast_subrange (s : Seq α) (i j : Int)
@@ -300,6 +369,13 @@ non-empty: the termination goal of `decreases s.len()` recursion through
   congr 1
   omega
 
+/-- Dropping the last element of `[i, j + 1)` yields `[i, j)`. -/
+@[simp, grind =] theorem dropLast_subrange_succ (s : Seq α) (i j : Int)
+    (low : 0 ≤ i) (order : i ≤ j) (high : j < s.len) :
+    (s.subrange i (j + 1)).dropLast = s.subrange i j := by
+  rw [dropLast_subrange s i (j + 1) low (by omega) (by omega)]
+  simp only [Int.add_sub_cancel]
+
 /-- The last element of a nonempty subrange `[i, j)` is `s.index (j - 1)`. -/
 @[simp, grind =] theorem last_subrange [Inhabited α] (s : Seq α) (i j : Int)
     (low : 0 ≤ i) (order : i < j) (high : j ≤ s.len) :
@@ -308,6 +384,13 @@ non-empty: the termination goal of `decreases s.len()` recursion through
   rw [len_subrange s i j low (by omega) high]
   rw [index_subrange s i j (j - i - 1) low (by omega) (by omega)]
   congr 1; omega
+
+/-- The last element of `[i, j + 1)` is `s[j]`. -/
+@[simp, grind =] theorem last_subrange_succ [Inhabited α] (s : Seq α) (i j : Int)
+    (low : 0 ≤ i) (order : i ≤ j) (high : j < s.len) :
+    (s.subrange i (j + 1)).last = s.index j := by
+  rw [last_subrange s i (j + 1) low (by omega) (by omega)]
+  simp only [Int.add_sub_cancel]
 
 /-- vstd's `drop_last_distributes_over_add`: `(a + b).drop_last = a +
 b.drop_last` when `b` is nonempty. -/

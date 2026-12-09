@@ -52,13 +52,18 @@ and case-study reports before generalizing them to a whole crate.
   `#[verifier::opaque]`/`reveal`/`reveal_with_fuel` —
   [examples/m2-specfns](../examples/m2-specfns/README.md);
 - vstd collections in spec positions: `Seq`, `Set`, `Map`, `Multiset`
-  (core operations) —
+  (core operations, including prefix-subrange `drop_last`/`last` and
+  `push`/`update` identities — c287–c288) —
   [examples/m2-collections](../examples/m2-collections/README.md);
 - user datatypes: structs, enums, tuples, `match` (as branch trees),
   constructors, field access, `is`-variant tests — emitted as real Lean
-  inductives — [examples/m3-datatypes](../examples/m3-datatypes/README.md);
+  inductives, with deterministic `datatype_cases` / fast conditional-split
+  discharge on chained `Result`/`Option` validators (c289–c290) —
+  [examples/m3-datatypes](../examples/m3-datatypes/README.md);
 - quantifiers: `forall`/`exists` as genuine `∀`/`∃` with range guards
-  folded in; triggers preserved as metadata but not consumed by Lean —
+  folded in, symbolic `quant_saturate` instantiation for 1-var/2-var/curried
+  `Seq` invariants and `choose` modus ponens (c291–c292); triggers preserved
+  as metadata but not consumed by Lean —
   [examples/m3-quantifiers](../examples/m3-quantifiers/README.md);
 - spec closures and higher-order spec fns: `spec_fn(T…) -> U` values,
   closures, and application as genuine Lean functions —
@@ -118,7 +123,8 @@ and case-study reports before generalizing them to a whole crate.
   length invariant for unbounded-length slice loops (c283–c284) —
   [examples/m3-slices](../examples/m3-slices/README.md);
 - machine bit operations: `&`, `|`, `^`, `!` (`BitNot` on fixed unsigned
-  widths, pinned `usize`, and signed integers — c279–c282), shifts as
+  widths, pinned `usize`, and signed integers — c279–c282), shifts and
+  little-endian `bor`/`shl` byte reconstruction (c285–c286) as
   `Vermilion.Bits` over `BitVec` — proved conversions and identity set,
   nothing trusted — and `by (bit_vector)` blocks as isolated queries —
   [examples/m4-bitvec](../examples/m4-bitvec/README.md);

@@ -814,6 +814,31 @@ rendered names coincide are refused rather than merged, and an
 application at a type that is still abstract fails closed.
 **Guards:** c250/c251.
 
+## Kernel-checked automation & library additions (untrusted proof search)
+
+Proof-search tactics and library lemmas in `Vermilion.Obligations`,
+`Vermilion.Vstd.Seq`, and `Vermilion.Vstd.SeqLib` are **not** part of the
+TCB: every proof term they synthesize is checked by Lean's kernel and
+audited by `#vrml_audit` against `["propext", "Classical.choice", "Quot.sound"]`.
+- `Vermilion.Vstd.Seq` / `Vermilion.Vstd.SeqLib` carry kernel-checked
+  `@[simp, grind =]` prefix-subrange and `dropLast`/`last`/`push`/`update`
+  identities (`dropLast_push`, `last_push`, `dropLast_update_last`,
+  `last_update_last`, `subrange_zero_update_of_ge`, `dropLast_subrange_succ`,
+  `last_subrange_succ`).
+- `Vermilion.Obligations` adds deterministic, kernel-checked ladder rungs and
+  fast paths: `vrml_split_ifs_fast` / `vrml_split_ifs_hyps_fast` with O(unique)
+  in-range `emod` collapse (`collapseInRangeEmods`), `datatype_cases` for
+  2-constructor `Result`/`Option` branch-join chains, `quant_saturate` for
+  symbolic 1-var/2-var/curried `Int`/`Seq` quantifier instantiation and
+  `Vermilion.chooseSpec` modus ponens, ordered `bor_shl_eq_add` reduction
+  before `shl_eq_mul` in `vrml_scalar_saturate`, and scoping the issue-#51
+  `vrmlHypCap` guard strictly to `nlinarith`/`clip_nlinarith` so >80-hypothesis
+  linear validators still traverse the deterministic rungs safely.
+- **Guards:** c285/c286 (little-endian `bor`/`shl` byte reconstruction),
+  c287/c288 (`Seq` `drop_last`/`last`/`push`/`update`/`subrange`),
+  c289/c290 (chained `Result` match joins), and c291/c292 (quantified
+  sorted `Seq` monotonicity), each paired with a fail-closed negative control.
+
 ## What keeps this honest
 
 - The **differential corpus** (`tests/differential/`) runs every case
