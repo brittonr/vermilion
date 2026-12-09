@@ -513,7 +513,8 @@ private def normalizeImpFalse : TacticM Bool := do
       | .forallE _ dom body _ =>
         if !body.hasLooseBVar 0 && body.cleanupAnnotations.isConstOf ``False then
           let dom := dom.cleanupAnnotations
-          out := out.push (decl.fvarId, mkApp (mkConst ``Not) dom)
+          if ← Meta.isProp dom then
+            out := out.push (decl.fvarId, mkApp (mkConst ``Not) dom)
       | _ => pure ()
     return out
   if toChange.isEmpty then return false
@@ -1145,6 +1146,7 @@ private def collapseInRangeEmods (allowOmega : Bool := true) (doReduceMod : Bool
           catch _ => pure ()
         else if allowOmega && omegaBudget > 0 && !lhs.isAppOf ``Vermilion.Seq.index then
           omegaBudget := omegaBudget - 1
+          let origGoals ← getGoals
           let saved ← Tactic.saveState
           let res ← tryCatchRuntimeEx (do
             let zeroE := mkIntLit 0
@@ -1156,7 +1158,7 @@ private def collapseInRangeEmods (allowOmega : Bool := true) (doReduceMod : Bool
             let ok ← tryFastOmega
             if ok && (← getUnsolvedGoals).isEmpty then
               let prf ← instantiateMVars mvar
-              setGoals [g]
+              setGoals origGoals
               let hLo := mkApp3 (mkConst ``And.left) leTy ltTy prf
               let hLt := mkApp3 (mkConst ``And.right) leTy ltTy prf
               if isVrml then
