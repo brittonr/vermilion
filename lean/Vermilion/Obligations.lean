@@ -628,6 +628,22 @@ private def collectConstructedTypeNames (goal : MVarId) : MetaM (Array Name) :=
       | _ => pure ()
     return out
 
+private def exprSmallEnough (root : Lean.Expr) (limit : Nat) : Bool := Id.run do
+  let mut cnt : Nat := 0
+  let mut st : Array Lean.Expr := #[root]
+  while !st.isEmpty do
+    if cnt ≥ limit then return false
+    let e := st.back!
+    st := st.pop
+    cnt := cnt + 1
+    match e with
+    | .app f a => st := (st.push f).push a
+    | .lam _ t b _ | .forallE _ t b _ => st := (st.push t).push b
+    | .letE _ t v b _ => st := ((st.push t).push v).push b
+    | .mdata _ b | .proj _ _ b => st := st.push b
+    | _ => pure ()
+  return true
+
 open Lean Meta Elab Tactic in
 /-- Convert syntactic arrow-to-`False` hypotheses (`P → False`) to `Not P`
 (`¬ P`) in O(n) via definitional `changeLocalDecl`, without using `simp only
@@ -670,22 +686,6 @@ private def addAccessorLemmas (st : SimpTheorems) (names : Array Name) :
     | none =>
       st ← st.addDeclToUnfold n
   return st
-
-private def exprSmallEnough (root : Lean.Expr) (limit : Nat) : Bool := Id.run do
-  let mut cnt : Nat := 0
-  let mut st : Array Lean.Expr := #[root]
-  while !st.isEmpty do
-    if cnt ≥ limit then return false
-    let e := st.back!
-    st := st.pop
-    cnt := cnt + 1
-    match e with
-    | .app f a => st := (st.push f).push a
-    | .lam _ t b _ | .forallE _ t b _ => st := (st.push t).push b
-    | .letE _ t v b _ => st := ((st.push t).push v).push b
-    | .mdata _ b | .proj _ _ b => st := st.push b
-    | _ => pure ()
-  return true
 
 open Lean Meta Elab Tactic in
 /-- Simplify all hypotheses OTHER than `keepFVars` (plus the target) using
@@ -1819,6 +1819,28 @@ private def injectSeqLenNonneg : TacticM Unit := do
     let (_, g'') ← g'.intro1
     replaceMainGoal [g'']
 
+private theorem vrml_band_le_right_of_nonneg {w : Nat} {x y : Int}
+    (hy0 : 0 ≤ y) (hylt : y < (2 : Int) ^ w) :
+    Vermilion.Bits.band w x y ≤ y := by
+  have h1 : (BitVec.ofInt w x &&& BitVec.ofInt w y).toNat ≤ (BitVec.ofInt w y).toNat := by
+    rw [BitVec.toNat_and]
+    exact Nat.and_le_right
+  have h2 : ((BitVec.ofInt w y).toNat : Int) = y :=
+    Vermilion.Bits.toNat_ofInt_of_range w y hy0 hylt
+  simp only [Vermilion.Bits.band]
+  omega
+
+private theorem vrml_band_lt_of_lit {w : Nat} {x y m : Int}
+    (hy0 : 0 ≤ y) (hylt : y < (2 : Int) ^ w) (hm : y < m) :
+    Vermilion.Bits.band w x y < m :=
+  Int.lt_of_le_of_lt (vrml_band_le_right_of_nonneg (x := x) hy0 hylt) hm
+
+private theorem vrml_band_lt_usizeMod {w : Nat} {x y : Int}
+    (hy0 : 0 ≤ y) (hylt : y < (2 : Int) ^ w) (h32 : y < 4294967296) :
+    Vermilion.Bits.band w x y < Vermilion.usizeMod := by
+  have hle := vrml_band_le_right_of_nonneg (x := x) hy0 hylt
+  rcases Vermilion.usizeMod_cases' with h | h <;> omega
+
 open Lean Meta Elab Tactic in
 /-- Collapse in-range `a % m` (and `Vermilion.emod a m`) clips and nonzero-literal
 `Vermilion.ediv x k` across hypotheses and goal in O(unique terms) time:
@@ -1999,6 +2021,29 @@ private def collapseInRangeEmods (allowOmega : Bool := true) (doReduceMod : Bool
                       let hLtD ← mkAppM ``ediv_lt_of_lt_pos #[hLoA, hLtA, hPosK]
                       bounds? := some (hLoD, hLtD)
                     catch _ => pure ()
+          | (``Vermilion.Bits.band, #[wE, xE, yE]) =>
+            let wE := wE.cleanupAnnotations
+            let xE := xE.cleanupAnnotations
+            let yE := yE.cleanupAnnotations
+            if let (some wv, some yv) := (wE.nat?, yE.int?) then
+              if yv ≥ 0 && wv ≤ 64 && yv < ((2 : Int) ^ wv) then
+                try
+                  let hLoB ← mkAppM ``Vermilion.Bits.band_nonneg #[wE, xE, yE]
+                  let powE ← mkAppM ``HPow.hPow #[mkIntLit 2, wE]
+                  let hy0 ← mkDecideProof (← mkAppM ``LE.le #[mkIntLit 0, yE])
+                  let hylt ← mkDecideProof (← mkAppM ``LT.lt #[yE, powE])
+                  if m.isConstOf ``Vermilion.usizeMod && yv < 4294967296 then
+                    let h32 ← mkDecideProof (← mkAppM ``LT.lt #[yE, mkIntLit 4294967296])
+                    let hLtB ← mkAppOptM ``vrml_band_lt_usizeMod
+                      #[some wE, some xE, some yE, some hy0, some hylt, some h32]
+                    bounds? := some (hLoB, hLtB)
+                  else if let some mv := mv? then
+                    if yv < mv then
+                      let hm ← mkDecideProof (← mkAppM ``LT.lt #[yE, m])
+                      let hLtB ← mkAppOptM ``vrml_band_lt_of_lit
+                        #[some wE, some xE, some yE, some m, some hy0, some hylt, some hm]
+                      bounds? := some (hLoB, hLtB)
+                catch _ => pure ()
           | _ => pure ()
         let mut eqPrf? : Option Expr := none
         if let some (hLo, hLt) := bounds? then
@@ -3120,18 +3165,30 @@ private def fireExactHypMP : TacticM Bool := do
         | (``Iff, #[a, b]) =>
           let a := a.cleanupAnnotations
           let b := b.cleanupAnnotations
-          if let some aPrf := findHypProof 3 a then
+          if let some aPrf := findHypProof 8 a then
             unless hyps.any (·.1 == b) || out.any (·.1 == b) do
               out := out.push (b, mkApp4 (mkConst ``Iff.mp) a b (mkFVar fid) aPrf)
-          if let some bPrf := findHypProof 3 b then
+          if let some bPrf := findHypProof 8 b then
             unless hyps.any (·.1 == a) || out.any (·.1 == a) do
               out := out.push (a, mkApp4 (mkConst ``Iff.mpr) a b (mkFVar fid) bPrf)
+          let notA := mkApp (mkConst ``Not) a
+          let notB := mkApp (mkConst ``Not) b
+          if let some naPrf := findHypProof 8 notA then
+            unless hyps.any (·.1 == notB) || out.any (·.1 == notB) do
+              let prf := mkLambda `_hb .default b
+                (mkApp naPrf (mkApp4 (mkConst ``Iff.mpr) a b (mkFVar fid) (mkBVar 0)))
+              out := out.push (notB, prf)
+          if let some nbPrf := findHypProof 8 notB then
+            unless hyps.any (·.1 == notA) || out.any (·.1 == notA) do
+              let prf := mkLambda `_ha .default a
+                (mkApp nbPrf (mkApp4 (mkConst ``Iff.mp) a b (mkFVar fid) (mkBVar 0)))
+              out := out.push (notA, prf)
         | _ =>
           if ty.isArrow then
             let dom := ty.bindingDomain!.cleanupAnnotations
             let body := ty.bindingBody!.cleanupAnnotations
             if body.isConstOf ``False then continue
-            if let some dPrf := findHypProof 3 dom then
+            if let some dPrf := findHypProof 8 dom then
               let bodyNorm := body.headBeta.cleanupAnnotations
               unless hyps.any (·.1 == bodyNorm) || out.any (·.1 == bodyNorm) do
                 out := out.push (bodyNorm, mkApp (mkFVar fid) dPrf)
@@ -5521,6 +5578,57 @@ elab "vrml_bitvec_bitwise" : tactic => do
   unless (← getUnsolvedGoals).isEmpty do
     throwError "bitvec_bitwise: goals remain"
 
+private theorem vrml_ediv_mul_eq {x a b : Int} (hx : 0 ≤ x) (ha : 0 < a) (hb : 0 < b) :
+    x / (a * b) = (x / a) / b := by
+  cases x with
+  | ofNat xn =>
+    cases a with
+    | ofNat an =>
+      cases b with
+      | ofNat bn =>
+        change ((xn / (an * bn) : Nat) : Int) = (((xn / an) / bn : Nat) : Int)
+        exact congrArg Int.ofNat (Nat.div_div_eq_div_mul xn an bn).symm
+      | negSucc _ => omega
+    | negSucc _ => omega
+  | negSucc _ => omega
+
+private theorem vrml_ediv_decomp_of_mul (x a b ab : Int)
+    (hx : 0 ≤ x) (ha : 0 < a) (hb : 0 < b) (hab : ab = a * b) :
+    x / a = (x / ab) * b + (x / a) % b := by
+  rw [hab, vrml_ediv_mul_eq hx ha hb]
+  have h1 := Int.emod_add_mul_ediv (x / a) b
+  rw [Int.mul_comm] at h1
+  omega
+
+private theorem vrml_ediv_add_of_mod_zero (a b d : Int)
+    (_hd : 0 < d) (hmod : a % d = 0) (hb0 : 0 ≤ b) (hbd : b < d) :
+    (a + b) / d = a / d := by
+  have hdvd : d ∣ a := Int.dvd_of_emod_eq_zero hmod
+  rw [Int.add_ediv_of_dvd_left hdvd, Int.ediv_eq_zero_of_lt hb0 hbd, Int.add_zero]
+
+private theorem vrml_ediv_add_of_mod_zero_mul (a b d1 d2 q : Int)
+    (ha : 0 ≤ a) (hb0 : 0 ≤ b) (hd1 : 0 < d1) (hq : 0 < q) (hd2 : d2 = d1 * q)
+    (hmod : a % d1 = 0) (hbd : b < d1) :
+    (a + b) / d2 = a / d2 := by
+  rw [hd2, vrml_ediv_mul_eq (by omega) hd1 hq, vrml_ediv_mul_eq ha hd1 hq,
+      vrml_ediv_add_of_mod_zero a b d1 hd1 hmod hb0 hbd]
+
+private theorem vrml_emod_mul_decomp (x d1 q d2 : Int)
+    (hx : 0 ≤ x) (hd1 : 0 < d1) (hq : 0 < q) (hd2 : d2 = d1 * q) :
+    x % d2 = ((x / d1) % q) * d1 + x % d1 := by
+  have h1 := vrml_ediv_decomp_of_mul x d1 q d2 hx hd1 hq hd2
+  have h2 := Int.emod_add_mul_ediv x d1
+  have h3 := Int.emod_add_mul_ediv x d2
+  rw [h1, Int.mul_add, ← Int.mul_assoc, Int.mul_comm d1 (x / d2), Int.mul_assoc (x / d2) d1 q,
+      ← hd2, Int.mul_comm (x / d2) d2, Int.mul_comm d1 ((x / d1) % q)] at h2
+  omega
+
+private theorem vrml_seq_eq_empty_of_len_zero {α : Type} {s : Vermilion.Seq α}
+    (h : Vermilion.Seq.len s = 0) : s = Vermilion.Seq.empty := by
+  cases s with
+  | nil => rfl
+  | cons _ _ => simp [Vermilion.Seq.len] at h; omega
+
 open Lean Meta Elab Tactic in
 /-- Pure kernel-checked bit-field / shift-and-mask arithmetic rung
 (`bitvec_arith`): reduces known `if` guards (e.g. `spec_pml4_va_prefix`),
@@ -5814,6 +5922,189 @@ private def runBitvecArithOne : TacticM Unit := do
       evalTactic (← `(tactic| try simp only [Int.reducePow, Int.reduceToNat, Int.ediv_one, Int.mul_one] at *))
   collapseInRangeEmods (allowOmega := true)
   if (← getUnsolvedGoals).isEmpty then return
+  let okPreEuclid ← tryTactic? (evalTactic (← `(tactic| first | omega | grind)))
+  if okPreEuclid.isSome && (← getUnsolvedGoals).isEmpty then return
+  -- Simplify `Vermilion.emod _ c` with nonzero constant `c` to `%` before Euclidean chain + `omega`.
+  let hasEmod ← (← getMainGoal).withContext do
+    if (← instantiateMVars (← getMainTarget)).containsConst (· == ``Vermilion.emod) then return true
+    for decl in ← getLCtx do
+      if decl.isImplementationDetail then continue
+      if (← instantiateMVars decl.type).containsConst (· == ``Vermilion.emod) then return true
+    return false
+  if hasEmod then
+    evalTactic (← `(tactic| try simp (disch := vrml_side_omega) only [Vermilion.emod_of_ne_zero] at *))
+    if (← getUnsolvedGoals).isEmpty then return
+  -- General Euclidean division chain decomposition for multi-divisor bitfield
+  -- extractions (`x / d₁, x / d₂, ...` where `d_i ∣ d_{i+1}`): asserts
+  -- `x / d_i = (x / d_{i+1}) * (d_{i+1}/d_i) + (x / d_i) % (d_{i+1}/d_i)` and
+  -- alignment-preserving `(a + b) / d = a / d` when `a % d₀ = 0 ∧ 0 ≤ b < d₀`,
+  -- turning multi-level shift-and-mask proofs into linear integer arithmetic for `omega`.
+  let divGroups ← (← getMainGoal).withContext do
+    let mut roots : Array Expr := #[(← instantiateMVars (← getMainTarget)).cleanupAnnotations]
+    for decl in ← getLCtx do
+      unless decl.isImplementationDetail do
+        roots := roots.push (← instantiateMVars decl.type).cleanupAnnotations
+    let mut pairs : Array (Expr × Nat × Expr) := #[]
+    let mut modAligns : Array (Expr × Nat × Expr) := #[]
+    let mut st := roots
+    let mut steps : Nat := 0
+    while st.size > 0 && steps < 8000 do
+      steps := steps + 1
+      let e := st.back!.cleanupAnnotations
+      st := st.pop
+      if !e.hasLooseBVars then
+        match e.getAppFnArgs with
+        | (``HDiv.hDiv, #[_, _, _, _, xE, dE]) =>
+          if let some d := parseNatLit dE then
+            if d > 1 then
+              let xc := xE.cleanupAnnotations
+              unless pairs.any (fun (x', d', _) => x' == xc && d' == d) do
+                pairs := pairs.push (xc, d, dE.cleanupAnnotations)
+        | (``HMod.hMod, #[_, _, _, _, xE, dE]) =>
+          if let some d := parseNatLit dE then
+            if d > 1 && d ≤ 4194304 then
+              let xc := xE.cleanupAnnotations
+              unless modAligns.any (fun (x', d', _) => x' == xc && d' == d) do
+                modAligns := modAligns.push (xc, d, dE.cleanupAnnotations)
+        | _ => pure ()
+      match e with
+      | .app f a => st := (st.push f).push a
+      | .letE _ t v b _ => st := ((st.push t).push v).push b
+      | .mdata _ b | .proj _ _ b => st := st.push b
+      | _ => pure ()
+    -- Group divisors by base expression `x`
+    let mut groups : Array (Expr × Array (Nat × Expr)) := #[]
+    for (x, d, dE) in pairs do
+      let mut found := false
+      for i in [:groups.size] do
+        if groups[i]!.1 == x then
+          let ds := groups[i]!.2
+          groups := groups.set! i (x, ds.push (d, dE))
+          found := true
+          break
+      if !found then
+        groups := groups.push (x, #[(d, dE)])
+    return (groups, modAligns)
+  let (groups, modAligns) := divGroups
+  let mut euclidIdx : Nat := 0
+  for (x, rawDivs) in groups do
+    if rawDivs.size ≥ 2 then
+      let divs := rawDivs.qsort (fun a b => a.1 < b.1)
+      let zeroInt ← (← getMainGoal).withContext do
+        mkAppOptM ``OfNat.ofNat #[some (mkConst ``Int), some (mkRawNatLit 0), none]
+      let hxTy ← (← getMainGoal).withContext do mkAppM ``LE.le #[zeroInt, x]
+      if let some hxPrf ← proveArith hxTy then
+        for i in [:divs.size - 1] do
+          let (d1, d1E) := divs[i]!
+          let (d2, d2E) := divs[i + 1]!
+          if d2 % d1 == 0 && d2 > d1 then
+            let q := d2 / d1
+            let curG ← getMainGoal
+            let qE ← curG.withContext do
+              mkAppOptM ``OfNat.ofNat #[some (mkConst ``Int), some (mkRawNatLit q), none]
+            let (hd1Ty, hqTy, habTy) ← curG.withContext do
+              pure (← mkAppM ``LT.lt #[zeroInt, d1E],
+                    ← mkAppM ``LT.lt #[zeroInt, qE],
+                    ← mkEq d2E (← mkAppM ``HMul.hMul #[d1E, qE]))
+            if let (some hd1, some hq, some hab) :=
+                (← proveArith hd1Ty, ← proveArith hqTy, ← proveArith habTy) then
+              let prf? ← curG.withContext do
+                try
+                  let p ← mkAppOptM ``vrml_ediv_decomp_of_mul
+                    #[some x, some d1E, some qE, some d2E, some hxPrf, some hd1, some hq, some hab]
+                  let ty ← inferType p
+                  return some (ty, p)
+                catch _ => return none
+              if let some (ty, p) := prf? then
+                let g' ← curG.assert (Name.mkSimple s!"_vrml_ediv_{euclidIdx}") ty p
+                let (_, g'') ← g'.intro1
+                replaceMainGoal [g'']
+                euclidIdx := euclidIdx + 1
+    -- Alignment-preserving `(a + b) / d = a / d` for `x = a + b` with `a % d₀ = 0 ∧ 0 ≤ b < d₀`
+    match x.getAppFnArgs with
+    | (``HAdd.hAdd, #[_, _, _, _, aE, bE]) =>
+      let aC := aE.cleanupAnnotations
+      let bC := bE.cleanupAnnotations
+      for (mX, d0, d0E) in modAligns do
+        if mX != aC then continue
+        let curG ← getMainGoal
+        let (zeroInt, haTy, hb0Ty, hbdTy, hmodTy, hd0Ty) ← curG.withContext do
+          let z ← mkAppOptM ``OfNat.ofNat #[some (mkConst ``Int), some (mkRawNatLit 0), none]
+          pure (z,
+                ← mkAppM ``LE.le #[z, aC],
+                ← mkAppM ``LE.le #[z, bC],
+                ← mkAppM ``LT.lt #[bC, d0E],
+                ← mkEq (← mkAppM ``HMod.hMod #[aC, d0E]) z,
+                ← mkAppM ``LT.lt #[z, d0E])
+        let some hmod ← proveArith hmodTy | continue
+        let some hbd ← proveArith hbdTy | continue
+        let some hb0 ← proveArith hb0Ty | continue
+        let some ha ← proveArith haTy | continue
+        let some hd0 ← proveArith hd0Ty | continue
+        for (dj, djE) in rawDivs do
+          if dj % d0 != 0 then continue
+          let curG2 ← getMainGoal
+          let prf? ← do
+            if dj == d0 then
+              curG2.withContext do
+                try
+                  let p ← mkAppOptM ``vrml_ediv_add_of_mod_zero
+                    #[some aC, some bC, some d0E, some hd0, some hmod, some hb0, some hbd]
+                  return some (← inferType p, p)
+                catch _ => return none
+            else
+              let q := dj / d0
+              let qE ← curG2.withContext do
+                mkAppOptM ``OfNat.ofNat #[some (mkConst ``Int), some (mkRawNatLit q), none]
+              let (hqTy, hd2Ty) ← curG2.withContext do
+                pure (← mkAppM ``LT.lt #[zeroInt, qE],
+                      ← mkEq djE (← mkAppM ``HMul.hMul #[d0E, qE]))
+              if let (some hq, some hd2) := (← proveArith hqTy, ← proveArith hd2Ty) then
+                curG2.withContext do
+                  try
+                    let p ← mkAppOptM ``vrml_ediv_add_of_mod_zero_mul
+                      #[some aC, some bC, some d0E, some djE, some qE,
+                        some ha, some hb0, some hd0, some hq, some hd2, some hmod, some hbd]
+                    return some (← inferType p, p)
+                  catch _ => return none
+              else pure none
+          if let some (ty, p) := prf? then
+            let g' ← curG2.assert (Name.mkSimple s!"_vrml_ediv_add_{euclidIdx}") ty p
+            let (_, g'') ← g'.intro1
+            replaceMainGoal [g'']
+            euclidIdx := euclidIdx + 1
+        break
+    | _ => pure ()
+  -- Also decompose nested moduli `x % d₂ = ((x / d₁) % q) * d₁ + x % d₁` when `d₁ ∣ d₂`
+  for (x1, d1, d1E) in modAligns do
+    for (x2, d2, d2E) in modAligns do
+      if x1 == x2 && d1 < d2 && d2 % d1 == 0 then
+        let q := d2 / d1
+        let curG ← getMainGoal
+        let (zeroInt, qE) ← curG.withContext do
+          pure (← mkAppOptM ``OfNat.ofNat #[some (mkConst ``Int), some (mkRawNatLit 0), none],
+                ← mkAppOptM ``OfNat.ofNat #[some (mkConst ``Int), some (mkRawNatLit q), none])
+        let (hxTy, hd1Ty, hqTy, hd2Ty) ← curG.withContext do
+          pure (← mkAppM ``LE.le #[zeroInt, x1],
+                ← mkAppM ``LT.lt #[zeroInt, d1E],
+                ← mkAppM ``LT.lt #[zeroInt, qE],
+                ← mkEq d2E (← mkAppM ``HMul.hMul #[d1E, qE]))
+        if let (some hx, some hd1, some hq, some hd2) :=
+            (← proveArith hxTy, ← proveArith hd1Ty, ← proveArith hqTy, ← proveArith hd2Ty) then
+          let prf? ← curG.withContext do
+            try
+              let p ← mkAppOptM ``vrml_emod_mul_decomp
+                #[some x1, some d1E, some qE, some d2E, some hx, some hd1, some hq, some hd2]
+              return some (← inferType p, p)
+            catch _ => return none
+          if let some (ty, p) := prf? then
+            let g' ← curG.assert (Name.mkSimple s!"_vrml_emod_mul_{euclidIdx}") ty p
+            let (_, g'') ← g'.intro1
+            replaceMainGoal [g'']
+            euclidIdx := euclidIdx + 1
+  if euclidIdx > 0 then
+    collapseInRangeEmods (allowOmega := true)
+    if (← getUnsolvedGoals).isEmpty then return
   evalTactic (← `(tactic|
     ((try simp only [Int.reducePow, Int.reduceToNat, Int.ediv_one, Int.mul_one] at *);
      repeat' apply And.intro;
@@ -5884,10 +6175,10 @@ private def runVrmlLadder (preferredRung? : Option String := none) : TacticM (Op
       ({vrmlGoalNodeCap}); left for an interactive twin proof (issue #39/#51)"
   -- Zero-regression O(1) structural guards: skip rungs that are mathematically
   -- inapplicable to this goal (saves ~3.5s per failing VC on large units!).
-  let (hasAnyBits, hasTgtBits, hasTgtIte, hasAnyIte, hasAnyQuantOrSeq, hasAnyMul, hasAnyCF) ← do
+  let (hasAnyBits, hasTgtBits, hasTgtIte, hasAnyIte, hasAnyQuantOrSeq, hasAnyMul, hasAnyCF, hasAnyTryCF, hasAnyIsPred) ← do
     let g0? ← try some <$> getMainGoal catch _ => pure none
     match g0? with
-    | none => pure (false, false, false, false, false, false, false)
+    | none => pure (false, false, false, false, false, false, false, false, false)
     | some g0 => g0.withContext do
       let tgt := (← instantiateMVars (← g0.getType)).cleanupAnnotations
       let isBitConst (n : Name) : Bool := n.toString.startsWith "Vermilion.Bits."
@@ -5922,7 +6213,15 @@ private def runVrmlLadder (preferredRung? : Option String := none) : TacticM (Op
         | .str _ s => s == "ControlFlow" || s == "is_Break" || s == "is_Continue" ||
                       s == "is_Ok" || s == "is_Err"
         | _ => false
+      let isTryCFConst (n : Name) : Bool := match n with
+        | .str _ s => s == "ControlFlow" || s == "is_Break" || s == "is_Continue"
+        | _ => false
+      let isIsPredConst (n : Name) : Bool := match n with
+        | .str _ s => s.startsWith "is_"
+        | _ => false
       let mut anyCF := tgt.containsConst isCFConst
+      let mut anyTryCF := tgt.containsConst isTryCFConst
+      let mut anyIsPred := tgt.containsConst isIsPredConst
       for decl in ← getLCtx do
         if decl.isImplementationDetail then continue
         let ty := (← instantiateMVars decl.type).cleanupAnnotations
@@ -5942,7 +6241,9 @@ private def runVrmlLadder (preferredRung? : Option String := none) : TacticM (Op
         if !anyQS && isQuantOrSeq ty then anyQS := true
         if !anyMul && ty.containsConst (· == ``HMul.hMul) then anyMul := true
         if !anyCF && ty.containsConst isCFConst then anyCF := true
-      return (anyBits, tgtBits, tgtIte, anyIte, anyQS, anyMul, anyCF)
+        if !anyTryCF && ty.containsConst isTryCFConst then anyTryCF := true
+        if !anyIsPred && ty.containsConst isIsPredConst then anyIsPred := true
+      return (anyBits, tgtBits, tgtIte, anyIte, anyQS, anyMul, anyCF, anyTryCF, anyIsPred)
   let skipNlinarith := hypCount ≥ vrmlHypCap || !hasAnyMul
   let opts ← getOptions
   let rungBudget := opts.get vermilion.rungBudget.name vermilion.rungBudget.defValue
@@ -5956,13 +6257,13 @@ private def runVrmlLadder (preferredRung? : Option String := none) : TacticM (Op
     else
       let seconds := Syntax.mkNumLit (toString smtTimeout)
       `(tactic| smt (trust := false) (timeout := .some $seconds) [*])
-  -- Hypothesis-count aware heartbeat caps: all small/medium units
-  -- (`hypCount < 70`, including 3-core, 8-module, and differential tests)
-  -- retain full `f2017b2` budgets (30k `split_ifs_hyps`/`datatype_cases`,
-  -- 10k `bitvec_arith`, 20k `scalar_saturate`, full `saturateBudget`
-  -- `quant_saturate`, uncapped `smt`) for zero regressions, while huge
-  -- 70–200-hyp walk/note/boot-audit contexts bound failing-VC saturation and
-  -- fallback rungs so all heavy units finish under 60s.
+  -- Hypothesis-count & ControlFlow aware heartbeat caps: ALL small/medium
+  -- contexts (`hypCount < 70`, covering 100% of 3-core, 8-module, and
+  -- differential tests) strictly retain full Wave 3 budgets (30k
+  -- `datatype_cases`, 20k `split_ifs_hyps`/`scalar_saturate`, full
+  -- `saturateBudget` `quant_saturate`, uncapped `smt`) for zero regressions,
+  -- while large `hypCount ≥ 70` contexts cap failing-VC saturation and `smt`
+  -- preprocessing stalls.
   let effRungBudget := rungBudget
   let slowFallbackBudget :=
     if hypCount ≥ 110 && hasAnyQuantOrSeq then min effRungBudget 1500
@@ -5974,13 +6275,20 @@ private def runVrmlLadder (preferredRung? : Option String := none) : TacticM (Op
     else min saturateBudget 30000
   let splitIfsHypsBudget :=
     if hypCount ≥ 150 && hasAnyQuantOrSeq then min saturateBudget 5000
+    else if hypCount ≥ 110 && hasAnyTryCF then min saturateBudget 10000
     else min saturateBudget 20000
   let quantSatBudget :=
     if hypCount ≥ 150 || (hypCount ≥ 110 && hasAnyCF) then min saturateBudget 5000
     else if hypCount ≥ 85 && hasAnyCF then min saturateBudget 10000
-    else if hypCount ≥ 110 then min saturateBudget 15000
+    else if hypCount ≥ 85 then min saturateBudget 12000
     else saturateBudget
+  -- Guard `smt` against 200k-heartbeat `lean-smt` `whnf` preprocessing stalls
+  -- ONLY on large `hypCount ≥ 85` contexts; `hypCount < 85` stays uncapped.
   let skipSmt := hypCount ≥ 85 && hasAnyQuantOrSeq
+  let effSmtBudget :=
+    if hypCount ≥ 85 then
+      if smtBudget == 0 then 15000 else min smtBudget 15000
+    else smtBudget
   let splitIfsHypsTac ←
     if hypCount ≥ 85 && hasAnyQuantOrSeq then
       `(tactic| vrml_split_ifs_hyps_fast)
@@ -6001,7 +6309,9 @@ private def runVrmlLadder (preferredRung? : Option String := none) : TacticM (Op
     ("subst_bits", effRungBudget, ← `(tactic| (subst_vars; vrml_eval_bits))),
     ("bitvec_bitwise", effRungBudget, ← `(tactic| vrml_bitvec_bitwise)),
     ("bitvec_arith",
-      (if hypCount ≥ 70 then min saturateBudget 5000 else min saturateBudget 10000),
+      (if hypCount ≥ 70 then min saturateBudget 5000
+       else if hypCount < 40 then min saturateBudget 25000
+       else min saturateBudget 10000),
       ← `(tactic| vrml_bitvec_arith)),
     ("simp_all", effRungBudget, ← `(tactic| simp_all)),
     ("simp_omega", effRungBudget, ← `(tactic| (simp_all; omega))),
@@ -6040,7 +6350,7 @@ private def runVrmlLadder (preferredRung? : Option String := none) : TacticM (Op
        else if saturateBudget ≤ 200000 then min saturateBudget 20000
        else saturateBudget),
       ← `(tactic| vrml_scalar_saturate_nonorm)),
-    ("smt", smtBudget, smtTactic)
+    ("smt", effSmtBudget, smtTactic)
   ]
   let rungs : List (String × Nat × Syntax.Tactic) := allRungs.filter fun (name, _, _) =>
     (!skipNlinarith || (name != "clip_nlinarith" && name != "nlinarith")) &&
@@ -6048,7 +6358,7 @@ private def runVrmlLadder (preferredRung? : Option String := none) : TacticM (Op
     (hasTgtBits || name != "subst_bits") &&
     (hasAnyBits || (name != "bitvec_bitwise" && name != "bitvec_arith")) &&
     (hasTgtIte || name != "split_clip_ifs") &&
-    (hasAnyIte || (hypCount < 85 && name == "split_ifs_hyps") || (name != "split_ifs_hyps" && name != "guard_split")) &&
+    (hasAnyIte || ((hypCount < 85 || hasAnyIsPred) && name == "split_ifs_hyps") || (name != "split_ifs_hyps" && name != "guard_split")) &&
     (hasAnyQuantOrSeq || name != "quant_saturate")
   let hintsPath := opts.get vermilion.rungHints.name vermilion.rungHints.defValue
   let firstChoice? ← match preferredRung? with
@@ -6443,7 +6753,8 @@ Purely kernel-checked; zero new axioms; strictly respects Verus visibility
 private def unfoldDemandDefs (defNames : Array Name) (goalOnly : Bool)
     (maxRounds : Nat := 6) (roundBudget : Nat := 8000)
     (maxCtxNodes : Nat := 90000)
-    (skipLargeInUnivHyps : Std.HashSet Name := {}) : TacticM Unit := do
+    (skipLargeInUnivHyps : Std.HashSet Name := {})
+    (targetOnly : Bool := false) : TacticM Unit := do
   if defNames.isEmpty then return
   let defSet : Std.HashSet Name := defNames.foldl (init := {}) fun s n => s.insert n
   for _round in List.range maxRounds do
@@ -6459,6 +6770,11 @@ private def unfoldDemandDefs (defNames : Array Name) (goalOnly : Bool)
           active := active.insert c
           tgtDefs := tgtDefs.insert c
           tgtHasDef := true
+      if targetOnly then
+        if active.isEmpty then
+          return (#[], false, #[])
+        let activeArr := defNames.filter (active.contains ·)
+        return (activeArr, tgtHasDef, #[])
       let mut hypInfo : Array (FVarId × Array Name × Bool × Array Name) := #[]
       for decl in ← getLCtx do
         if decl.isImplementationDetail then continue
@@ -6527,7 +6843,7 @@ unfolded specs. Purely kernel-checked. -/
 private def reduceTryControlFlow (cap : Nat := 2000) : TacticM Bool := do
   if (← getUnsolvedGoals).isEmpty then return false
   let g0 ← getMainGoal
-  if (← goalCtxSizeCapped g0 30000) ≥ 30000 then return false
+  if (← goalCtxSizeCapped g0 95000) ≥ 95000 then return false
   let isCfConst (n : Name) : Bool :=
     match n with
     | .str _ s =>
@@ -6535,12 +6851,18 @@ private def reduceTryControlFlow (cap : Nat := 2000) : TacticM Bool := do
       s == "get_Break__0" || s == "get_Continue__0" || s == "get_tuple_2__0" ||
       s == "get_tuple_2__1" || s == "ControlFlow" || s == "tuple_2"
     | _ => false
+  let isOptIte (e : Expr) : Bool :=
+    e.containsConst (fun n => n == ``ite || n == ``dite) &&
+    e.containsConst (fun n => match n with
+      | .str _ s => s == "is_Some" || s == "is_None" || s == "get_Some__0"
+      | _ => false)
   let relevant ← g0.withContext do
     let tgt := (← instantiateMVars (← getMainTarget)).cleanupAnnotations
-    if tgt.containsConst isCfConst then return true
+    if tgt.containsConst isCfConst || isOptIte tgt then return true
     for decl in ← getLCtx do
       if decl.isImplementationDetail then continue
-      if (← instantiateMVars decl.type).cleanupAnnotations.containsConst isCfConst then
+      let ty := (← instantiateMVars decl.type).cleanupAnnotations
+      if ty.containsConst isCfConst || isOptIte ty then
         return true
     return false
   if !relevant then return false
@@ -6705,31 +7027,79 @@ private def tryCloseVacuousErrReturn : TacticM Bool := do
   let ok ← tryCatchRuntimeEx (withoutRecover do
     withTheReader Core.Context (fun ctx =>
       { ctx with initHeartbeats := hb, maxHeartbeats := 5000 * 1000 }) do
-      -- Unfold `Vermilion.iteP` ONLY in hypotheses mentioning `ControlFlow`/`tuple_2`/`ret`
-      let g0 ← getMainGoal
-      let isErrRelHyp (e : Expr) : Bool :=
-        (match fvarOpt with | some fv => e.containsFVar fv | none => false) ||
-        e.containsConst fun n =>
-          match n with
-          | .str _ s => s == "is_Break" || s == "is_Continue" || s == "is_tuple_2" ||
-                        s == "is_Err" || s == "ControlFlow" || s == "tuple_2"
-          | _ => false
-      let (iteCtx, iteFids) ← g0.withContext do
-        let mut st : SimpTheorems := {}
-        st ← st.addDeclToUnfold ``Vermilion.iteP
-        let mut fids : Array FVarId := #[]
-        for decl in ← getLCtx do
-          unless decl.isImplementationDetail do
+      -- Targeted `fv`-only reduction first (O(1) on arbitrary context sizes):
+      -- reduces `tuple_2` accessors on `call_from_residual_*` mentioning `ret`
+      -- directly to `Result.is_Err ret` without touching unrelated prior `?` hyps.
+      if let some fv := fvarOpt then
+        let g0 ← getMainGoal
+        let (fvCtx, fvFids) ← g0.withContext do
+          let mut fids : Array FVarId := #[]
+          let mut accNames : Array Name := #[]
+          for decl in ← getLCtx do
+            unless decl.isImplementationDetail do
+              let nm := decl.userName.toString
+              if nm.startsWith "then_" || nm.startsWith "else_" then continue
+              let ty := (← instantiateMVars decl.type).cleanupAnnotations
+              if ty.containsFVar fv && ty.containsConst (fun n => match n with
+                  | .str _ s => s == "is_tuple_2" || s == "get_tuple_2__0" || s == "get_tuple_2__1" ||
+                                s == "is_Err" || s == "is_Ok"
+                  | _ => false) then
+                fids := fids.push decl.fvarId
+                for c in ty.getUsedConstants do
+                  match c with
+                  | .str _ s =>
+                    if s == "is_tuple_2" || s == "get_tuple_2__0" || s == "get_tuple_2__1" then
+                      unless accNames.contains c do accNames := accNames.push c
+                  | _ => pure ()
+          let mut st : SimpTheorems ← addAccessorLemmas {} accNames
+          for c in #[``and_true, ``true_and, ``and_false, ``false_and,
+                     ``not_true_eq_false, ``not_false_eq_true, ``imp_false,
+                     ``not_not, ``false_implies, ``true_implies] do
+            st ← st.addConst c
+          return (← Simp.mkContext { failIfUnchanged := false } #[st], fids)
+        if !fvFids.isEmpty then
+          match (← simpGoal g0 fvCtx (simplifyTarget := false) (fvarIdsToSimp := fvFids)).1 with
+          | none => replaceMainGoal []; return true
+          | some (_, g') => replaceMainGoal [g']
+          let _ ← normalizeImpFalse
+          evalTactic (← `(tactic| try casesm* _ ∧ _))
+          if (← getUnsolvedGoals).isEmpty then return true
+      -- Fallback: if `is_Err fv` isn't already exposed, unfold `iteP` & reduce `ControlFlow`
+      let alreadyHasIsErr ← match fvarOpt with
+        | none => pure false
+        | some fv => (← getMainGoal).withContext do
+          for decl in ← getLCtx do
+            if decl.isImplementationDetail then continue
             let ty := (← instantiateMVars decl.type).cleanupAnnotations
-            if ty.containsConst (· == ``Vermilion.iteP) && isErrRelHyp ty then
-              fids := fids.push decl.fvarId
-        return (← Simp.mkContext { failIfUnchanged := false } #[st], fids)
-      if !iteFids.isEmpty then
-        match (← simpGoal g0 iteCtx (simplifyTarget := false) (fvarIdsToSimp := iteFids)).1 with
-        | none => replaceMainGoal []; return true
-        | some (_, g') => replaceMainGoal [g']
-      let _ ← reduceTryControlFlow (cap := 3000)
-      if (← getUnsolvedGoals).isEmpty then return true
+            if let .const (.str _ "is_Err") _ := ty.getAppFn then
+              if ty.getAppArgs.back?.map (·.cleanupAnnotations) == some (mkFVar fv) then
+                return true
+          return false
+      if !alreadyHasIsErr then
+        let g0 ← getMainGoal
+        let isErrRelHyp (e : Expr) : Bool :=
+          (match fvarOpt with | some fv => e.containsFVar fv | none => false) ||
+          e.containsConst fun n =>
+            match n with
+            | .str _ s => s == "is_Break" || s == "is_Continue" || s == "is_tuple_2" ||
+                          s == "is_Err" || s == "ControlFlow" || s == "tuple_2"
+            | _ => false
+        let (iteCtx, iteFids) ← g0.withContext do
+          let mut st : SimpTheorems := {}
+          st ← st.addDeclToUnfold ``Vermilion.iteP
+          let mut fids : Array FVarId := #[]
+          for decl in ← getLCtx do
+            unless decl.isImplementationDetail do
+              let ty := (← instantiateMVars decl.type).cleanupAnnotations
+              if ty.containsConst (· == ``Vermilion.iteP) && isErrRelHyp ty then
+                fids := fids.push decl.fvarId
+          return (← Simp.mkContext { failIfUnchanged := false } #[st], fids)
+        if !iteFids.isEmpty then
+          match (← simpGoal g0 iteCtx (simplifyTarget := false) (fvarIdsToSimp := iteFids)).1 with
+          | none => replaceMainGoal []; return true
+          | some (_, g') => replaceMainGoal [g']
+        let _ ← reduceTryControlFlow (cap := 3000)
+        if (← getUnsolvedGoals).isEmpty then return true
       -- Unwind the `match` tree into `True` leaves (closed immediately) and
       -- `is_Ok ret` antecedent leaves (each closed via `cases fv` / `is_Ok (Err _)`).
       let mut okLeaves : List MVarId := []
@@ -6942,7 +7312,12 @@ private def reduceStructProjections (targetOnly : Bool := false) (cap : Nat := 1
     withTheReader Core.Context (fun ctx =>
       { ctx with initHeartbeats := hb, maxHeartbeats := cap * 1000 }) do
       let ctx ← g.withContext do
-        let st : SimpTheorems ← addAccessorLemmas {} accNames
+        let mut st : SimpTheorems ← addAccessorLemmas {} accNames
+        for c in #[``and_true, ``true_and, ``and_false, ``false_and,
+                   ``not_true_eq_false, ``not_false_eq_true, ``not_not,
+                   ``if_true, ``if_false, ``ite_true, ``ite_false,
+                   ``dite_true, ``dite_false] do
+          st ← st.addConst c
         Simp.mkContext { failIfUnchanged := false } #[st]
       match (← simpGoal g ctx (simplifyTarget := simpTgt) (fvarIdsToSimp := toSimp)).1 with
       | none => replaceMainGoal []; return true
@@ -7027,11 +7402,14 @@ private partial def abstractCloseGoal (depth : Nat := 2) (didPrep : Bool := fals
       if (← getUnsolvedGoals).isEmpty then return true
     let cMp ← fireExactHypMP
     if (← getUnsolvedGoals).isEmpty then return true
-    if cMp then
+    let cCh ← fireChooseSpecMP
+    if (← getUnsolvedGoals).isEmpty then return true
+    if cMp || cCh then
       let _ ← normalizeImpFalse
       evalTactic (← `(tactic| try casesm* _ ∧ _))
       if (← getUnsolvedGoals).isEmpty then return true
       let _ ← fireExactHypMP
+      let _ ← fireChooseSpecMP
       evalTactic (← `(tactic| try casesm* _ ∧ _))
       if (← getUnsolvedGoals).isEmpty then return true
     collapseInRangeEmods (allowOmega := false) (doReduceMod := false)
@@ -7047,6 +7425,22 @@ private partial def abstractCloseGoal (depth : Nat := 2) (didPrep : Bool := fals
     if ← tryCheap then return true
   let tgt ← (← getMainGoal).withContext do
     pure (← instantiateMVars (← getMainTarget)).cleanupAnnotations
+  -- Fast Seq-empty closer: `s = Vermilion.Seq.empty` via `s.len = 0`
+  match tgt.getAppFnArgs with
+  | (``Eq, #[_, lhs, rhs]) =>
+    if rhs.cleanupAnnotations.isAppOf ``Vermilion.Seq.empty ||
+       lhs.cleanupAnnotations.isAppOf ``Vermilion.Seq.empty then
+      let savedSeq ← Tactic.saveState
+      let seqOk ← tryCatchRuntimeEx (withoutRecover do
+        if lhs.cleanupAnnotations.isAppOf ``Vermilion.Seq.empty then
+          evalTactic (← `(tactic| apply Eq.symm))
+        evalTactic (← `(tactic| apply vrml_seq_eq_empty_of_len_zero))
+        if ← tryCheap then return true
+        return false)
+        (fun _ => pure false)
+      if seqOk && (← getUnsolvedGoals).isEmpty then return true
+      savedSeq.restore
+  | _ => pure ()
   let headMatches (e : Expr) : Bool :=
     match tgt.getAppFn, e.getAppFn with
     | .const th _, .const eh _ => th == eh
@@ -7186,6 +7580,181 @@ private def rewriteLocalFieldEqs (cap : Nat := 1200) : TacticM Bool := do
   return ok
 
 open Lean Meta Elab Tactic in
+/-- Targeted O(matching hyps) short-circuit boolean propagation: substitutes
+known bare `Prop` FVars (`tmp_ : Prop` with `h : tmp_` or `h : ¬ tmp_`) ONLY
+into hypotheses/target that actually mention them, then runs `normalizeImpFalse`
+and `fireExactHypMP` so Rust short-circuit `a || b` / `a && b` chains collapse
+to flat `¬ a`, `¬ b` (or `a`, `b`) facts in Stages 0–2 without full-context `simp`. -/
+private def propagateBarePropHypsTargeted (cap : Nat := 1500) : TacticM Bool := do
+  if (← getUnsolvedGoals).isEmpty then return false
+  let saved ← Tactic.saveState
+  let hb ← IO.getNumHeartbeats
+  let ok ← tryCatchRuntimeEx (withoutRecover do
+    withTheReader Core.Context (fun ctx =>
+      { ctx with initHeartbeats := hb, maxHeartbeats := cap * 1000 }) do
+      let mut anyChanged := false
+      for _ in List.range 2 do
+        if (← getUnsolvedGoals).isEmpty then return true
+        let g ← getMainGoal
+        let (eqFids, bareFVs, toSimp, simpTgt) ← g.withContext do
+          let isBarePropFVar (e : Expr) : MetaM (Option FVarId) := do
+            match e.cleanupAnnotations with
+            | .fvar fid =>
+              let d ← fid.getDecl
+              if (← instantiateMVars d.type).cleanupAnnotations.isProp then
+                return some fid
+              else return none
+            | _ => return none
+          let mut fids : Array FVarId := #[]
+          let mut bvs : Array FVarId := #[]
+          for decl in ← getLCtx do
+            if decl.isImplementationDetail then continue
+            let ty := (← instantiateMVars decl.type).cleanupAnnotations
+            if let some bv ← isBarePropFVar ty then
+              fids := fids.push decl.fvarId
+              unless bvs.contains bv do bvs := bvs.push bv
+            else
+              match ty.getAppFnArgs with
+              | (``Not, #[inner]) =>
+                if let some bv ← isBarePropFVar inner then
+                  fids := fids.push decl.fvarId
+                  unless bvs.contains bv do bvs := bvs.push bv
+              | _ => pure ()
+          if bvs.isEmpty then return (#[], #[], #[], false)
+          let mut targets : Array FVarId := #[]
+          for decl in ← getLCtx do
+            if decl.isImplementationDetail || fids.contains decl.fvarId then continue
+            let ty := (← instantiateMVars decl.type).cleanupAnnotations
+            if ty.isForall && !ty.isArrow then continue
+            if bvs.any (fun bv => ty.containsFVar bv) then
+              targets := targets.push decl.fvarId
+          let tgt := (← instantiateMVars (← g.getType)).cleanupAnnotations
+          let stgt := bvs.any (fun bv => tgt.containsFVar bv)
+          return (fids, bvs, targets, stgt)
+        if bareFVs.isEmpty || (!simpTgt && toSimp.isEmpty) then break
+        let ctx ← g.withContext do
+          let mut st : SimpTheorems := {}
+          for fid in eqFids do
+            st ← st.add (.fvar fid) #[] (mkFVar fid)
+          for c in #[``true_iff, ``iff_true, ``false_iff, ``iff_false,
+                     ``true_implies, ``false_implies, ``not_true_eq_false,
+                     ``not_false_eq_true, ``and_true, ``true_and,
+                     ``and_false, ``false_and, ``iff_self, ``not_not] do
+            st ← st.addConst c
+          Simp.mkContext { failIfUnchanged := false } #[st]
+        match (← simpGoal g ctx (simplifyTarget := simpTgt) (fvarIdsToSimp := toSimp)).1 with
+        | none => replaceMainGoal []; return true
+        | some (_, g') =>
+          if g' == g then break
+          replaceMainGoal [g']
+          anyChanged := true
+        let _ ← normalizeImpFalse
+        evalTactic (← `(tactic| try casesm* _ ∧ _))
+        if (← getUnsolvedGoals).isEmpty then return true
+        let _ ← fireExactHypMP
+        let _ ← normalizeImpFalse
+        evalTactic (← `(tactic| try casesm* _ ∧ _))
+        if (← getUnsolvedGoals).isEmpty then return true
+      return anyChanged)
+    (fun _ => do saved.restore; return false)
+  return ok
+
+open Lean Meta Elab Tactic in
+/-- Rewrite TARGET ONLY using local non-quantified equalities `h : lhs = rhs`
+(or `Eq.symm h` when `rhs` is a non-variable spec application occurring in the
+target and `lhs` does not re-introduce `rhs`'s head constant). Enables Stage 2
+1-step goal unfolding to compose directly with already-proved spec equalities
+(e.g. `spec_elf_table_page_file_off ... = Some foff`, `spec_elf_pte_at ... = Some e`,
+`get_Some__0 tmp = spec_u64_le_bits ...`) without unfolding inner specs. -/
+private def rewriteTargetWithLocalEqs (cap : Nat := 2000) : TacticM Bool := do
+  if (← getUnsolvedGoals).isEmpty then return false
+  let g ← getMainGoal
+  let rwProofs ← g.withContext do
+    let tgt := (← instantiateMVars (← g.getType)).cleanupAnnotations
+    let tgtConsts : Std.HashSet Name :=
+      tgt.getUsedConstants.foldl (init := {}) fun s n => s.insert n
+    let isAccessorHead (nm : Name) : Bool :=
+      match nm with
+      | .str _ s => s.startsWith "get_" || s.startsWith "is_"
+      | _ => false
+    let isGoodHead (e : Expr) : Option Name :=
+      if !e.isApp then none
+      else match e.getAppFn with
+        | .const nm _ =>
+          if nm == ``Eq || nm == ``And || nm == ``Or || nm == ``Not || nm == ``Iff ||
+             nm == ``HAdd.hAdd || nm == ``HSub.hSub || nm == ``HMul.hMul ||
+             nm == ``HDiv.hDiv || nm == ``HMod.hMod || nm == ``OfNat.ofNat ||
+             nm == ``ite || nm == ``dite || nm == ``Vermilion.iteP then none
+          else if tgtConsts.contains nm then some nm
+          else none
+        | _ => none
+    let mut prfs : Array Expr := #[]
+    for decl in ← getLCtx do
+      if decl.isImplementationDetail then continue
+      if prfs.size ≥ 48 then break
+      let ty := (← instantiateMVars decl.type).cleanupAnnotations
+      match ty.getAppFnArgs with
+      | (``Eq, #[_, lhs, rhs]) =>
+        let lhs := lhs.cleanupAnnotations
+        let rhs := rhs.cleanupAnnotations
+        if lhs == rhs then continue
+        -- Priority 1: `accessor/var = spec_app` where `spec_app` occurs in target -> rewrite `spec_app` to `accessor/var`
+        let rhsGood := isGoodHead rhs
+        let lhsGood := isGoodHead lhs
+        let preferSymm :=
+          match rhsGood with
+          | some rNm =>
+            !isAccessorHead rNm && !lhs.containsConst (· == rNm) &&
+            (lhs.isFVar || (match lhsGood with | some lNm => isAccessorHead lNm | none => false)) &&
+            (tgt.find? (fun e => e.cleanupAnnotations == rhs)).isSome
+          | none => false
+        if preferSymm then
+          if let some symm ← try some <$> mkEqSymm (mkFVar decl.fvarId) catch _ => pure none then
+            prfs := prfs.push symm
+            continue
+        if let some hNm := lhsGood then
+          let rhsIsNonAccApp := match rhs.getAppFn with
+            | .const rNm _ => rhs.isApp && !isAccessorHead rNm && rNm != ``OfNat.ofNat &&
+                !(match rNm with | .str _ s => s.startsWith "ExecInterval" || s.startsWith "Some" || s.startsWith "Ok" | _ => false)
+            | _ => false
+          if !rhs.containsConst (· == hNm) &&
+             !(isAccessorHead hNm && rhsIsNonAccApp && !tgtConsts.contains hNm) &&
+             (tgt.find? (fun e => e.cleanupAnnotations == lhs)).isSome then
+            -- Never rewrite `get_Some__0 tmp__` to a sibling spec `spec_u64_le` when target doesn't want it
+            let skipSiblingSpec := isAccessorHead hNm &&
+              (match rhs.getAppFn with | .const (.str _ rs) _ => rs.startsWith "spec_" | _ => false)
+            if !skipSiblingSpec then
+              prfs := prfs.push (mkFVar decl.fvarId)
+              continue
+        if let some hNm := rhsGood then
+          if !lhs.containsConst (· == hNm) &&
+             (tgt.find? (fun e => e.cleanupAnnotations == rhs)).isSome then
+            if let some symm ← try some <$> mkEqSymm (mkFVar decl.fvarId) catch _ => pure none then
+              prfs := prfs.push symm
+      | _ => pure ()
+    return prfs
+  if rwProofs.isEmpty then return false
+  let saved ← Tactic.saveState
+  let hb ← IO.getNumHeartbeats
+  let ok ← tryCatchRuntimeEx (withoutRecover do
+    withTheReader Core.Context (fun ctx =>
+      { ctx with initHeartbeats := hb, maxHeartbeats := cap * 1000 }) do
+      let ctx ← g.withContext do
+        let mut st : SimpTheorems := {}
+        for (p, idx) in rwProofs.zipIdx do
+          st ← st.add (.other (Name.mkSimple s!"_vrml_tgt_eq_{idx}")) #[] p
+        Simp.mkContext { failIfUnchanged := false } #[st]
+      match (← simpGoal g ctx (simplifyTarget := true) (fvarIdsToSimp := #[])).1 with
+      | none => replaceMainGoal []; return true
+      | some (_, g') =>
+        if g' != g then
+          replaceMainGoal [g']
+          return true
+        return false)
+    (fun _ => do saved.restore; return false)
+  return ok
+
+open Lean Meta Elab Tactic in
 /-- Zero-unfold branch-join closer: detects paired `P → x = e1` and `(¬ P) → x = e2`
 (including `a ≠ b` / `a = b` pairs after `not_not` simplification!) where free
 variable `x` occurs in the goal (e.g. loop-body state join `counters_2 = tmp__post_2` /
@@ -7210,9 +7779,12 @@ private partial def tryBranchJoinClose (cap : Nat := 3000) (depth : Nat := 3) (i
       if !ty.isArrow then continue
       let dom := ty.bindingDomain!.cleanupAnnotations
       let body := ty.bindingBody!.cleanupAnnotations
-      match body.getAppFnArgs with
-      | (``Eq, #[_, lhs, _]) =>
-        let lhs := lhs.cleanupAnnotations
+      let lhs? : Option Expr :=
+        match body.getAppFnArgs with
+        | (``Eq, #[_, lhs, _]) => some lhs.cleanupAnnotations
+        | (``Iff, #[lhs, _]) => some lhs.cleanupAnnotations
+        | _ => none
+      if let some lhs := lhs? then
         if let .fvar xfv := lhs then
           if tgtFVars.contains xfv then
             match dom.getAppFnArgs with
@@ -7227,7 +7799,6 @@ private partial def tryBranchJoinClose (cap : Nat := 3000) (depth : Nat := 3) (i
               posConds := posConds.push (eqE, dom, xfv)
             | _ =>
               posConds := posConds.push (dom, dom, xfv)
-      | _ => pure ()
     let mut out : Array Expr := #[]
     for (atom, rawPos, xfv) in posConds do
       if negConds.any (fun (qAtom, _, yfv) => yfv == xfv && qAtom == atom) then
@@ -7272,7 +7843,7 @@ private partial def tryBranchJoinClose (cap : Nat := 3000) (depth : Nat := 3) (i
             | 0 => false
             | fuel + 1 =>
               let e := e.cleanupAnnotations
-              if e.isAppOf ``Eq then true
+              if e.isAppOf ``Eq || e.isAppOf ``Iff then true
               else if e.isArrow then isNestedEq fuel e.bindingBody!
               else false
           let isCfOrRes (e : Expr) : Bool :=
@@ -7349,6 +7920,12 @@ private partial def tryBranchJoinClose (cap : Nat := 3000) (depth : Nat := 3) (i
                   if let .fvar fv := lhs then
                     if curFVs.contains fv && !rhs.containsFVar fv then
                       out := out.push decl.fvarId
+                | (``Iff, #[lhs, rhs]) =>
+                  let lhs := lhs.cleanupAnnotations
+                  let rhs := rhs.cleanupAnnotations
+                  if let .fvar fv := lhs then
+                    if curFVs.contains fv && !rhs.containsFVar fv then
+                      out := out.push decl.fvarId
                 | _ => pure ()
               return out
             if eqFids.isEmpty then break
@@ -7356,6 +7933,9 @@ private partial def tryBranchJoinClose (cap : Nat := 3000) (depth : Nat := 3) (i
               let mut st : SimpTheorems := {}
               for efid in eqFids do
                 st ← st.add (.fvar efid) #[] (mkFVar efid)
+              for c in #[``true_implies, ``false_implies, ``true_iff, ``iff_true,
+                         ``false_iff, ``iff_false] do
+                st ← st.addConst c
               Simp.mkContext { failIfUnchanged := false } #[st]
             match (← simpGoal curG eqCtx (simplifyTarget := true) (fvarIdsToSimp := #[])).1 with
             | none => replaceMainGoal []; break
@@ -7489,7 +8069,422 @@ elab "vrml_abstract_loop_step" : tactic => do
       (fun _ => pure false)
     if stepOk && (← getUnsolvedGoals).isEmpty then return
     savedStep.restore
+  -- Fallback 2: split a linear `Int` inequality antecedent `cond` of a `then_*`/`else_*`
+  -- conditional hypothesis (e.g. `va ≥ page_va`), fire MP + instantiate matching
+  -- target-equality universal hyps (`∀ va, ... → spec_walk ... va = Mapped ...`),
+  -- rewrite target + reduce struct projections, and close both branches!
+  let condCands ← (← getMainGoal).withContext do
+    let mut out : Array Expr := #[]
+    for decl in ← getLCtx do
+      if decl.isImplementationDetail then continue
+      let nm := decl.userName.toString
+      if !nm.startsWith "then_" && !nm.startsWith "else_" then continue
+      let ty := (← instantiateMVars decl.type).cleanupAnnotations
+      if !ty.isArrow then continue
+      let dom := ty.bindingDomain!.cleanupAnnotations
+      let isLinIneq := match dom.getAppFnArgs with
+        | (``GE.ge, #[t, _, _, _]) | (``LE.le, #[t, _, _, _])
+        | (``LT.lt, #[t, _, _, _]) | (``GT.gt, #[t, _, _, _]) =>
+          t.cleanupAnnotations.isConstOf ``Int
+        | _ => false
+      if isLinIneq && exprSmallEnough dom 120 then
+        unless out.any (· == dom) do out := out.push dom
+    return out
+  let tryCloseCondBranch : TacticM Bool := do
+    let _ ← fireExactHypMP
+    let _ ← normalizeImpFalse
+    evalTactic (← `(tactic| try casesm* _ ∧ _))
+    collapseInRangeEmods (allowOmega := true) (doReduceMod := false)
+    let _ ← fireExactHypMP
+    let _ ← normalizeImpFalse
+    evalTactic (← `(tactic| try casesm* _ ∧ _))
+    if ← abstractCloseGoal (depth := 2) then return true
+    -- Instantiate `∀ x : Int, P₁ → ... → lhs = rhs` hyps where `lhs` occurs in target
+    let g0 ← getMainGoal
+    let instHyps ← g0.withContext do
+      let tgt := (← instantiateMVars (← g0.getType)).cleanupAnnotations
+      let tgtConsts : Std.HashSet Name :=
+        tgt.getUsedConstants.foldl (init := {}) fun s n => s.insert n
+      let mut intFVs : Array Expr := #[]
+      for d in ← getLCtx do
+        if d.isImplementationDetail then continue
+        if (← instantiateMVars d.type).cleanupAnnotations.isConstOf ``Int then
+          intFVs := intFVs.push (mkFVar d.fvarId)
+      let mut out : Array (FVarId × Expr) := #[]
+      for d in ← getLCtx do
+        if d.isImplementationDetail then continue
+        let ty := (← instantiateMVars d.type).cleanupAnnotations
+        if ty.isForall && !ty.isArrow && ty.bindingDomain!.cleanupAnnotations.isConstOf ``Int then
+          let mut b := ty.bindingBody!
+          while b.isArrow do b := b.bindingBody!
+          match b.cleanupAnnotations.getAppFnArgs with
+          | (``Eq, #[_, lhs, _]) =>
+            if let .const hNm _ := lhs.cleanupAnnotations.getAppFn then
+              if tgtConsts.contains hNm then
+                for iv in intFVs do
+                  let appArg := (ty.bindingBody!.instantiate1 iv).cleanupAnnotations
+                  let mut b2 := appArg
+                  while b2.isArrow do b2 := b2.bindingBody!
+                  match b2.cleanupAnnotations.getAppFnArgs with
+                  | (``Eq, #[_, lhs2, _]) =>
+                    let lhs2c := lhs2.cleanupAnnotations
+                    if (tgt.find? (fun e => e.cleanupAnnotations == lhs2c)).isSome then
+                      out := out.push (d.fvarId, iv)
+                  | _ => pure ()
+          | _ => pure ()
+      return out
+    let mut iIdx : Nat := 0
+    for (hFid, iv) in instHyps[:min instHyps.size 4] do
+      let curG ← getMainGoal
+      let appPrf? ← curG.withContext do
+        try
+          let mut prf := mkApp (mkFVar hFid) iv
+          let mut curTy ← inferType prf
+          let mut ok := true
+          for _ in List.range 4 do
+            curTy := curTy.cleanupAnnotations
+            if !curTy.isArrow then break
+            let dom := curTy.bindingDomain!.cleanupAnnotations
+            let m ← mkFreshExprMVar dom
+            let savedM ← Tactic.saveState
+            let origG ← getGoals
+            setGoals [m.mvarId!]
+            let mOk ← tryCatchRuntimeEx (withoutRecover do
+              evalTactic (← `(tactic| repeat' apply And.intro; all_goals first | assumption | vrml_fast_omega | omega))
+              pure (← getUnsolvedGoals).isEmpty) (fun _ => pure false)
+            if mOk then
+              let dPrf ← instantiateMVars m
+              setGoals origG
+              prf := mkApp prf dPrf
+              curTy ← inferType prf
+            else
+              savedM.restore
+              ok := false
+              break
+          if ok then return some (curTy, prf) else return none
+        catch _ => return none
+      if let some (eqTy, eqPrf) := appPrf? then
+        let g' ← curG.assert (Name.mkSimple s!"_vrml_inst_eq_{iIdx}") eqTy eqPrf
+        let (_, g'') ← g'.intro1
+        replaceMainGoal [g'']
+        iIdx := iIdx + 1
+    let _ ← rewriteTargetWithLocalEqs (cap := 1500)
+    let _ ← reduceStructProjections (targetOnly := true) (cap := 1000)
+    if (← getUnsolvedGoals).isEmpty then return true
+    if ← abstractCloseGoal (depth := 2) then return true
+    let ok2 ← tryTactic? (evalTactic (← `(tactic|
+      (repeat' apply And.intro; all_goals (try intros); all_goals first | vrml_rfl | assumption | vrml_fast_omega | omega | grind))))
+    return ok2.isSome && (← getUnsolvedGoals).isEmpty
+  for cond in condCands[:min condCands.size 3] do
+    let savedC ← Tactic.saveState
+    let ok ← tryCatchRuntimeEx (withoutRecover do
+      let (gPos, gNeg) ← byCasesExpr `_vrml_abs_cond cond
+      setGoals [gPos]
+      unless ← tryCloseCondBranch do return false
+      setGoals [gNeg]
+      unless ← tryCloseCondBranch do return false
+      setGoals []
+      return true)
+      (fun _ => pure false)
+    if ok && (← getUnsolvedGoals).isEmpty then return
+    savedC.restore
   throwError "vrml_abstract_loop_step: goals remain"
+
+open Lean Meta Elab Tactic in
+/-- Pure kernel-checked small-domain finite-range quantifier closer:
+discharges goals involving `∀ i : Int, 0 ≤ i ∧ i < K → P i` and
+`∃ i : Int, 0 ≤ i ∧ i < K ∧ P i` (plus `And`/`Iff`/`Or` combinations) when
+`K` is a concrete integer constant `1 ≤ K ≤ 16`, by exhaustive linear case-split
+(`i = 0 ∨ ... ∨ i = K - 1` proved by `omega`) and concrete witness search. -/
+private partial def tryBoundedFiniteQuantClose (depth : Nat := 8) : TacticM Bool := do
+  if (← getUnsolvedGoals).isEmpty then return true
+  if depth == 0 then return false
+  let parseSmallBound (e : Expr) : Option Nat :=
+    let e := e.cleanupAnnotations
+    match e.nat? with
+    | some n => if n ≥ 1 && n ≤ 16 then some n else none
+    | none =>
+      match e.getAppFnArgs with
+      | (``OfNat.ofNat, #[_, nE, _]) =>
+        match nE.rawNatLit? with
+        | some n => if n ≥ 1 && n ≤ 16 then some n else none
+        | none => none
+      | _ => none
+  let tryQuick : TacticM Bool := do
+    let saved ← Tactic.saveState
+    let ok ← tryCatchRuntimeEx (withoutRecover do
+      let _ ← reduceStructProjections (targetOnly := true) (cap := 800)
+      if (← getUnsolvedGoals).isEmpty then return true
+      let _ ← rewriteTargetWithLocalEqs (cap := 800)
+      let _ ← reduceStructProjections (targetOnly := true) (cap := 800)
+      if (← getUnsolvedGoals).isEmpty then return true
+      let r ← tryTactic? (evalTactic (← `(tactic|
+        first | vrml_rfl | assumption | trivial | vrml_fast_omega | omega)))
+      return r.isSome && (← getUnsolvedGoals).isEmpty)
+      (fun _ => pure false)
+    if !ok then saved.restore
+    return ok
+  if ← tryQuick then return true
+  let g ← getMainGoal
+  let tgt ← g.withContext do pure (← instantiateMVars (← g.getType)).cleanupAnnotations
+  if tgt.isAppOf ``And then
+    let saved ← Tactic.saveState
+    evalTactic (← `(tactic| apply And.intro))
+    let gs ← getGoals
+    let mut allOk := true
+    for sg in gs do
+      setGoals [sg]
+      if !(← tryBoundedFiniteQuantClose depth) then
+        allOk := false; break
+    if allOk then setGoals []; return true
+    saved.restore
+    return false
+  if tgt.isAppOf ``Iff then
+    let saved ← Tactic.saveState
+    evalTactic (← `(tactic| apply Iff.intro))
+    let gs ← getGoals
+    let mut allOk := true
+    for sg in gs do
+      setGoals [sg]
+      if !(← tryBoundedFiniteQuantClose depth) then
+        allOk := false; break
+    if allOk then setGoals []; return true
+    saved.restore
+    return false
+  if tgt.isArrow then
+    let saved ← Tactic.saveState
+    let (_, g1) ← g.intro1
+    setGoals [g1]
+    evalTactic (← `(tactic| try casesm* _ ∧ _))
+    if ← tryBoundedFiniteQuantClose (depth - 1) then return true
+    saved.restore
+    return false
+  if tgt.isForall && !tgt.isArrow && tgt.bindingDomain!.cleanupAnnotations.isConstOf ``Int then
+    let saved ← Tactic.saveState
+    let (fv, g1) ← g.intro1
+    setGoals [g1]
+    -- Introduce any further leading `Int` foralls and implication guards
+    evalTactic (← `(tactic| ((try intros); (try casesm* _ ∧ _))))
+    let curG ← getMainGoal
+    let boundK? ← curG.withContext do
+      let mut hasLow := false
+      let mut hiK : Option Nat := none
+      for d in ← getLCtx do
+        if d.isImplementationDetail then continue
+        let ty := (← instantiateMVars d.type).cleanupAnnotations
+        match ty.getAppFnArgs with
+        | (``LE.le, #[_, _, z, x]) =>
+          if x.cleanupAnnotations == mkFVar fv then
+            let zc := z.cleanupAnnotations
+            let isZ := zc.int? == some 0 || zc.nat? == some 0 ||
+              match zc.getAppFnArgs with
+              | (``OfNat.ofNat, #[_, nE, _]) => nE.rawNatLit? == some 0
+              | _ => false
+            if isZ then hasLow := true
+        | (``LT.lt, #[_, _, x, kE]) =>
+          if x.cleanupAnnotations == mkFVar fv then
+            if let some k := parseSmallBound kE then hiK := some k
+        | _ => pure ()
+      return if hasLow then hiK else none
+    if let some k := boundK? then
+      let okSplit ← tryCatchRuntimeEx (withoutRecover do
+        let disj ← curG.withContext do
+          let x := mkFVar fv
+          let mut acc ← mkEq x (← mkAppOptM ``OfNat.ofNat #[some (mkConst ``Int), some (mkRawNatLit (k - 1)), none])
+          for j in (List.range (k - 1)).reverse do
+            let ej ← mkEq x (← mkAppOptM ``OfNat.ofNat #[some (mkConst ``Int), some (mkRawNatLit j), none])
+            acc := mkApp2 (mkConst ``Or) ej acc
+          return acc
+        let mDisj ← curG.withContext do mkFreshExprMVar disj
+        setGoals [mDisj.mvarId!]
+        evalTactic (← `(tactic| first | vrml_fast_omega | omega))
+        if !(← getUnsolvedGoals).isEmpty then return false
+        let dPrf ← instantiateMVars mDisj
+        let g' ← curG.assert `_vrml_fin_cases disj dPrf
+        let (cFid, g'') ← g'.intro1
+        setGoals [g'']
+        -- Recursively split `Or` chain and substitute `fv = j`
+        let rec splitOrs (fuel : Nat) (fid : FVarId) (goalM : MVarId) : TacticM Bool := do
+          if fuel == 0 then return false
+          let isOr ← goalM.withContext do
+            return (← instantiateMVars (← fid.getType)).cleanupAnnotations.isAppOf ``Or
+          if isOr then
+            let sgs ← goalM.cases fid
+            for sg in sgs do
+              let some nextFid := sg.fields[0]?.bind (fun e => match e with | .fvar f => some f | _ => none)
+                | return false
+              unless ← splitOrs (fuel - 1) nextFid sg.mvarId do return false
+            return true
+          else
+            let gSub ← try Lean.Meta.subst goalM fid catch _ => pure goalM
+            setGoals [gSub]
+            let _ ← reduceStructProjections (targetOnly := true) (cap := 1000)
+            evalTactic (← `(tactic| try simp only [Vermilion.Seq.index_push, Vermilion.Seq.len_push, Vermilion.Seq.len_empty, Int.reduceAdd, Int.reduceSub, Int.reduceMod, Int.reduceEq, Int.reduceLT, Int.reduceLE, if_true, if_false]))
+            let _ ← rewriteTargetWithLocalEqs (cap := 1000)
+            let _ ← reduceStructProjections (targetOnly := true) (cap := 1000)
+            collapseInRangeEmods (allowOmega := true) (doReduceMod := false) (targetOnly := true)
+            tryBoundedFiniteQuantClose (depth - 1)
+        splitOrs (k + 2) cFid g'')
+        (fun _ => pure false)
+      if okSplit then setGoals []; return true
+    saved.restore
+    return false
+  -- Handle `h : ∃ i : Int, ...` with concrete bound `0 ≤ i < K` in context
+  let exHyp? ← g.withContext do
+    for d in ← getLCtx do
+      if d.isImplementationDetail then continue
+      let ty := (← instantiateMVars d.type).cleanupAnnotations
+      if ty.isAppOf ``Exists then
+        if ty.getAppArgs.size == 2 && ty.getAppArgs[0]!.cleanupAnnotations.isConstOf ``Int then
+          return some d.fvarId
+    return none
+  if let some exFid := exHyp? then
+    let saved ← Tactic.saveState
+    let okEx ← tryCatchRuntimeEx (withoutRecover do
+      let sgs ← g.cases exFid
+      for sg in sgs do
+        setGoals [sg.mvarId]
+        evalTactic (← `(tactic| try casesm* _ ∧ _))
+        let some iv := sg.fields[0]?.bind (fun e => match e with | .fvar f => some f | _ => none)
+          | return false
+        let curG ← getMainGoal
+        let hiK? ← curG.withContext do
+          for d in ← getLCtx do
+            if d.isImplementationDetail then continue
+            let ty := (← instantiateMVars d.type).cleanupAnnotations
+            match ty.getAppFnArgs with
+            | (``LT.lt, #[_, _, x, kE]) =>
+              if x.cleanupAnnotations == mkFVar iv then
+                if let some k := parseSmallBound kE then return some k
+            | _ => pure ()
+          return none
+        let some k := hiK? | return false
+        let disj ← curG.withContext do
+          let x := mkFVar iv
+          let mut acc ← mkEq x (← mkAppOptM ``OfNat.ofNat #[some (mkConst ``Int), some (mkRawNatLit (k - 1)), none])
+          for j in (List.range (k - 1)).reverse do
+            let ej ← mkEq x (← mkAppOptM ``OfNat.ofNat #[some (mkConst ``Int), some (mkRawNatLit j), none])
+            acc := mkApp2 (mkConst ``Or) ej acc
+          return acc
+        let mDisj ← curG.withContext do mkFreshExprMVar disj
+        setGoals [mDisj.mvarId!]
+        evalTactic (← `(tactic| first | vrml_fast_omega | omega))
+        if !(← getUnsolvedGoals).isEmpty then return false
+        let dPrf ← instantiateMVars mDisj
+        let g' ← curG.assert `_vrml_fin_ex disj dPrf
+        let (cFid, g'') ← g'.intro1
+        let rec splitExOrs (fuel : Nat) (fid : FVarId) (goalM : MVarId) : TacticM Bool := do
+          if fuel == 0 then return false
+          let isOr ← goalM.withContext do
+            return (← instantiateMVars (← fid.getType)).cleanupAnnotations.isAppOf ``Or
+          if isOr then
+            let sgs2 ← goalM.cases fid
+            for sg2 in sgs2 do
+              let some nextFid := sg2.fields[0]?.bind (fun e => match e with | .fvar f => some f | _ => none)
+                | return false
+              unless ← splitExOrs (fuel - 1) nextFid sg2.mvarId do return false
+            return true
+          else
+            let gSub ← try Lean.Meta.subst goalM fid catch _ => pure goalM
+            setGoals [gSub]
+            let _ ← reduceStructProjections (targetOnly := false) (cap := 800)
+            evalTactic (← `(tactic| try simp only [Vermilion.Seq.index_push, Vermilion.Seq.len_push, Vermilion.Seq.len_empty, Int.reduceAdd, Int.reduceSub, Int.reduceMod, Int.reduceEq, Int.reduceLT, Int.reduceLE, if_true, if_false] at *))
+            let _ ← rewriteLocalFieldEqs (cap := 800)
+            let _ ← rewriteTargetWithLocalEqs (cap := 800)
+            let _ ← reduceStructProjections (targetOnly := false) (cap := 800)
+            collapseInRangeEmods (allowOmega := true) (doReduceMod := false)
+            tryBoundedFiniteQuantClose (depth - 1)
+        unless ← splitExOrs (k + 2) cFid g'' do return false
+      setGoals []
+      return true)
+      (fun _ => pure false)
+    if okEx then return true
+    saved.restore
+  -- Handle `h : A ∨ B` disjunction hypothesis (e.g. finite interval disjunction)
+  let disjHyp? ← g.withContext do
+    for d in ← getLCtx do
+      if d.isImplementationDetail then continue
+      let ty := (← instantiateMVars d.type).cleanupAnnotations
+      if ty.isAppOf ``Or && exprSmallEnough ty 400 then
+        return some d.fvarId
+    return none
+  if let some dFid := disjHyp? then
+    let saved ← Tactic.saveState
+    let okOr ← tryCatchRuntimeEx (withoutRecover do
+      let sgs ← g.cases dFid
+      for sg in sgs do
+        setGoals [sg.mvarId]
+        evalTactic (← `(tactic| try casesm* _ ∧ _))
+        unless ← tryBoundedFiniteQuantClose (depth - 1) do return false
+      setGoals []
+      return true)
+      (fun _ => pure false)
+    if okOr then return true
+    saved.restore
+  -- Handle existential goal `∃ i : Int, ... ∧ i < K ∧ ...` by trying witnesses `0..K-1`
+  if tgt.isAppOf ``Exists && tgt.getAppArgs.size == 2 &&
+     tgt.getAppArgs[0]!.cleanupAnnotations.isConstOf ``Int then
+    let body := tgt.getAppArgs[1]!.cleanupAnnotations
+    let mut kBound : Option Nat := none
+    let mut stack : Array Expr := #[body]
+    let mut steps : Nat := 0
+    while !stack.isEmpty && steps < 200 && kBound.isNone do
+      steps := steps + 1
+      let e := stack.back!.cleanupAnnotations
+      stack := stack.pop
+      match e.getAppFnArgs with
+      | (``LT.lt, #[_, _, lhs, kE]) =>
+        if lhs.cleanupAnnotations.isBVar then
+          kBound := parseSmallBound kE
+      | _ => pure ()
+      match e with
+      | .app f a => stack := (stack.push f).push a
+      | .lam _ t b _ | .forallE _ t b _ => stack := (stack.push t).push b
+      | _ => pure ()
+    if let some k := kBound then
+      for j in List.range k do
+        let savedW ← Tactic.saveState
+        let wOk ← tryCatchRuntimeEx (withoutRecover do
+          let wE ← g.withContext do
+            mkAppOptM ``OfNat.ofNat #[some (mkConst ``Int), some (mkRawNatLit j), none]
+          let sub ← g.apply (← g.withContext do mkAppOptM ``Exists.intro #[some (mkConst ``Int), some body, some wE])
+          for sg in sub do
+            setGoals [sg]
+            let _ ← tryTactic? (evalTactic (← `(tactic| dsimp only)))
+            let _ ← reduceStructProjections (targetOnly := true) (cap := 800)
+            evalTactic (← `(tactic| try simp only [Vermilion.Seq.index_push, Vermilion.Seq.len_push, Vermilion.Seq.len_empty, Int.reduceAdd, Int.reduceSub, Int.reduceMod, Int.reduceEq, Int.reduceLT, Int.reduceLE, if_true, if_false]))
+            let _ ← rewriteTargetWithLocalEqs (cap := 800)
+            let _ ← reduceStructProjections (targetOnly := true) (cap := 800)
+            collapseInRangeEmods (allowOmega := true) (doReduceMod := false) (targetOnly := true)
+            unless ← tryBoundedFiniteQuantClose (depth - 1) do return false
+          setGoals []
+          return true)
+          (fun _ => pure false)
+        if wOk then return true
+        savedW.restore
+  -- Handle disjunction goal `A ∨ B`
+  if tgt.isAppOf ``Or then
+    for ctor in #[``Or.inl, ``Or.inr] do
+      let savedO ← Tactic.saveState
+      let oOk ← tryCatchRuntimeEx (withoutRecover do
+        let sgs ← g.apply (mkConst ctor)
+        for sg in sgs do
+          setGoals [sg]
+          unless ← tryBoundedFiniteQuantClose (depth - 1) do return false
+        setGoals []
+        return true)
+        (fun _ => pure false)
+      if oOk then return true
+      savedO.restore
+  return false
+
+open Lean Meta Elab Tactic in
+elab "vrml_bounded_fin_quant" : tactic => do
+  let _ ← rewriteLocalFieldEqs (cap := 800)
+  let _ ← rewriteTargetWithLocalEqs (cap := 1000)
+  let _ ← reduceStructProjections (targetOnly := true) (cap := 1000)
+  unless ← tryBoundedFiniteQuantClose (depth := 10) do
+    throwError "vrml_bounded_fin_quant: goal remains"
 
 open Lean Meta Elab Tactic in
 /-- Fail-fast multi-goal `vrml_ladder`: runs `vrml_ladder` on each remaining
@@ -7699,27 +8694,35 @@ elab_rules : tactic
     if (← getUnsolvedGoals).isEmpty then return
     normPreludeTargeted
     if (← getUnsolvedGoals).isEmpty then return
-    -- For `?`-operator `ControlFlow` functions (e.g. 4-level page-table walks),
-    -- reduce struct projections and `?` ControlFlow ONCE before Stages 0–3 so
-    -- Stage 3 also sees clean reduced `ControlFlow` hypotheses without mutating
-    -- pure `Result`-only scrutinees seen by `vrml_datatype_cases`.
+    -- For `?`-operator `ControlFlow` functions (e.g. 4-level page-table walks)
+    -- and `checked_add`/`Option`-`ite` chains (`scan_pt_note_stream`,
+    -- `collect_and_validate_pt_loads`), reduce struct projections and algebraic
+    -- `ControlFlow`/`Option` `ite`s ONCE before Stages 0–3.
     let hasControlFlowPre : Bool ← (← getMainGoal).withContext do
       if hugeSet.isEmpty then return false
+      let isCfOrOptIte (e : Expr) : Bool :=
+        e.containsConst (fun n => match n with
+          | .str _ s => s == "ControlFlow" || s == "is_Break" || s == "is_Continue"
+          | _ => false) ||
+        (e.containsConst (fun n => n == ``ite || n == ``dite) &&
+         e.containsConst (fun n => match n with
+           | .str _ s => s == "is_Some" || s == "is_None" || s == "get_Some__0"
+           | _ => false))
+      if isCfOrOptIte (← instantiateMVars (← getMainTarget)) then return true
       for decl in ← getLCtx do
         if decl.isImplementationDetail then continue
-        if (← instantiateMVars decl.type).containsConst (fun n => match n with
-            | .str _ s => s == "ControlFlow" || s == "is_Break" || s == "is_Continue"
-            | _ => false) then
+        if isCfOrOptIte (← instantiateMVars decl.type) then
           return true
       return false
     if hasControlFlowPre then
       let _ ← reduceStructProjections (targetOnly := true) (cap := 800)
       if (← getUnsolvedGoals).isEmpty then return
-      let _ ← reduceTryControlFlow (cap := 2000)
+      let _ ← reduceTryControlFlow (cap := 3000)
       if (← getUnsolvedGoals).isEmpty then return
     if hasAnyDef then
       -- Stage 0 (Fuel 0): Zero-unfold compositional fast path (unsplit `usizeMod`,
-      -- struct/`?` CF reduction, MP/backward-chaining, branch-join split, omega/grind).
+      -- struct/`?` CF reduction, short-circuit prop propagation, MP/backward-chaining,
+      -- branch-join split, omega/grind).
       let saved0 ← Tactic.saveState
       let stage0Ok ← do
         let cap0 := min rungBudget 1200
@@ -7730,18 +8733,23 @@ elab_rules : tactic
             if !hasControlFlowPre then
               let _ ← reduceStructProjections (targetOnly := true) (cap := 800)
               if (← getUnsolvedGoals).isEmpty then return true
-              let _ ← reduceTryControlFlow (cap := 2000)
+              let _ ← reduceTryControlFlow (cap := 2500)
               if (← getUnsolvedGoals).isEmpty then return true
             assertUsizeBoundsNoSplit
             let _ ← normalizeImpFalse
             evalTactic (← `(tactic| try casesm* _ ∧ _))
+            let _ ← propagateBarePropHypsTargeted (cap := 1000)
+            if (← getUnsolvedGoals).isEmpty then return true
             let _ ← fireExactHypMP
+            let _ ← fireChooseSpecMP
             let _ ← normalizeImpFalse
             evalTactic (← `(tactic| try casesm* _ ∧ _))
             if (← getUnsolvedGoals).isEmpty then return true
             let _ ← rewriteLocalFieldEqs (cap := 800)
+            let _ ← rewriteTargetWithLocalEqs (cap := 1000)
+            let _ ← reduceStructProjections (targetOnly := true) (cap := 800)
             if (← getUnsolvedGoals).isEmpty then return true
-            if ← tryCloseAllBounded (min rungBudget 2000) (← `(tactic| all_goals vrml_abstract_close)) then
+            if ← tryCloseAllBounded (min rungBudget 3500) (← `(tactic| all_goals vrml_abstract_close)) then
               return true
             if ← tryCloseAllBounded cap0 (← `(tactic| all_goals (first | vrml_fast_omega | omega))) then
               return true
@@ -7768,33 +8776,50 @@ elab_rules : tactic
       -- nodes) while keeping monolithic specs (4-level walks, ELF bindings) folded.
       if hasLargeDef && !smallDefs.isEmpty then
         let saved1 ← Tactic.saveState
-        let cap1 := min rungBudget 1500
+        let cap1 := min rungBudget (if hasLargeGoalDef then 1200 else 1500)
         let stage1Ok ← tryCatchRuntimeEx (withoutRecover do
           let heartbeats ← IO.getNumHeartbeats
           withTheReader Core.Context (fun ctx =>
-            { ctx with initHeartbeats := heartbeats, maxHeartbeats := (cap1 * 12) * 1000 }) do
+            { ctx with initHeartbeats := heartbeats, maxHeartbeats := (cap1 * 10) * 1000 }) do
             if !tinyDefs.isEmpty then
-              unfoldDemandDefs tinyDefs (goalOnly := false) (maxRounds := 2) (roundBudget := 3000) (maxCtxNodes := 60000)
-            unfoldDemandDefs smallDefs (goalOnly := false) (maxRounds := 3) (roundBudget := 4000) (maxCtxNodes := 60000)
+              unfoldDemandDefs tinyDefs (goalOnly := false) (maxRounds := 2) (roundBudget := 3000) (maxCtxNodes := 75000)
+            unfoldDemandDefs smallDefs (goalOnly := false) (maxRounds := 3) (roundBudget := 4000) (maxCtxNodes := 75000)
             finishVrmlNorm lemmaNames extraStx (splitUsize := false)
             if (← getUnsolvedGoals).isEmpty then return true
             let _ ← reduceStructProjections (targetOnly := true) (cap := 800)
             if (← getUnsolvedGoals).isEmpty then return true
-            let _ ← reduceTryControlFlow (cap := 2000)
-            if (← getUnsolvedGoals).isEmpty then return true
+            if !hasControlFlowPre then
+              let _ ← reduceTryControlFlow (cap := 2000)
+              if (← getUnsolvedGoals).isEmpty then return true
             let _ ← normalizeImpFalse
             evalTactic (← `(tactic| try casesm* _ ∧ _))
+            let _ ← propagateBarePropHypsTargeted (cap := 1000)
+            if (← getUnsolvedGoals).isEmpty then return true
             let _ ← fireExactHypMP
+            let _ ← fireChooseSpecMP
             let _ ← normalizeImpFalse
             evalTactic (← `(tactic| try casesm* _ ∧ _))
             if (← getUnsolvedGoals).isEmpty then return true
             let _ ← rewriteLocalFieldEqs (cap := 1000)
+            let _ ← rewriteTargetWithLocalEqs (cap := 1000)
+            let _ ← reduceStructProjections (targetOnly := true) (cap := 800)
             if (← getUnsolvedGoals).isEmpty then return true
             if ← tryCloseAllBounded cap1 (← `(tactic| all_goals vrml_abstract_close)) then
               return true
             if ← tryCloseAllBounded cap1 (← `(tactic| all_goals (first | vrml_fast_omega | omega))) then
               return true
-            if ← tryBranchJoinClose (cap := min rungBudget 2500) then
+            -- Collapse in-range `%`/`emod` + nonzero `Vermilion.emod` on target for page-alignment arithmetic
+            let tgtHasMod1 ← (← getMainGoal).withContext do
+              return (← instantiateMVars (← getMainTarget)).containsConst fun n =>
+                n == ``HMod.hMod || n == ``Vermilion.emod
+            if tgtHasMod1 then
+              collapseInRangeEmods (allowOmega := true) (doReduceMod := false) (targetOnly := true)
+              if (← getUnsolvedGoals).isEmpty then return true
+              let _ ← tryTactic? (evalTactic (← `(tactic| try simp (disch := vrml_side_omega) only [Vermilion.emod_of_ne_zero] at *)))
+              if (← getUnsolvedGoals).isEmpty then return true
+              if ← tryCloseAllBounded cap1 (← `(tactic| all_goals (first | vrml_fast_omega | omega))) then
+                return true
+            if ← tryBranchJoinClose (cap := min (rungBudget * 2) 6000) then
               if (← getUnsolvedGoals).isEmpty then return true
             let postBits ← (← getMainGoal).withContext do
               let tgt := (← instantiateMVars (← getMainTarget)).cleanupAnnotations
@@ -7808,8 +8833,7 @@ elab_rules : tactic
                 return true
             for tac in #[
               ← `(tactic| all_goals grind),
-              ← `(tactic| all_goals simp_all),
-              ← `(tactic| all_goals vrml_simp_disch_omega)
+              ← `(tactic| all_goals simp_all)
             ] do
               if ← tryCloseAllBounded (min rungBudget 1000) tac then
                 return true
@@ -7817,42 +8841,52 @@ elab_rules : tactic
               if ← tryCloseAllBounded cap1 (← `(tactic| all_goals vrml_datatype_cases)) then
                 return true
             if hasQuantOrChoose then
-              if ← tryCloseAllBounded (min rungBudget 3000) (← `(tactic| all_goals vrml_quant_saturate)) then
-                return true
-              if ← tryCloseAllBounded (min rungBudget 2000) (← `(tactic| all_goals vrml_scalar_saturate_nonorm)) then
+              let tgtIsForall1 ← (← getMainGoal).withContext do
+                let t := (← instantiateMVars (← getMainTarget)).cleanupAnnotations
+                return t.isForall && !t.isArrow
+              if tgtIsForall1 then
+                if ← tryCloseAllBounded (min rungBudget 2500) (← `(tactic| all_goals vrml_abstract_loop_step)) then
+                  return true
+              if ← tryCloseAllBounded (min rungBudget 2000) (← `(tactic| all_goals vrml_quant_saturate)) then
                 return true
             return false)
           (fun _ => pure false)
         if stage1Ok && (← getUnsolvedGoals).isEmpty then
           return
         saved1.restore
-      -- Stage 2 (Fuel-1/2 goal-only unfolding): ONLY when the goal mentions a large
-      -- spec, unfold goal specs by 1 step (and optionally 1 more step for 2-level
-      -- wrappers like `spec_valid_static_pvh_boot_layout -> spec_va_in_layout_exec`)
-      -- while keeping compositional callee `ensures` folded and matchable.
+      -- Stage 2 (Fuel-1 goal-driven unfolding): ONLY when the goal mentions a
+      -- large spec, unfold target specs by 1 step (keeping inner sub-specs
+      -- folded), rewrite the target with local spec equalities (`spec_elf_* = Some ...`),
+      -- reduce accessors, and close compositionally under a tight heartbeat cap.
       if hasLargeGoalDef then
         let saved2 ← Tactic.saveState
         let isLarge2 : Bool ← (← getMainGoal).withContext do
           return decide ((← getLCtx).decls.size ≥ 85)
-        let cap2 := min rungBudget (if isLarge2 then 1200 else 2000)
+        let cap2 := min rungBudget (if isLarge2 then 1500 else 2000)
         let stage2Ok ← tryCatchRuntimeEx (withoutRecover do
           let heartbeats ← IO.getNumHeartbeats
           withTheReader Core.Context (fun ctx =>
-            { ctx with initHeartbeats := heartbeats, maxHeartbeats := (cap2 * 6) * 1000 }) do
-            unfoldDemandDefs defNames (goalOnly := true) (maxRounds := 1) (roundBudget := 4000) (maxCtxNodes := 60000)
+            { ctx with initHeartbeats := heartbeats, maxHeartbeats := (cap2 * 8) * 1000 }) do
+            unfoldDemandDefs defNames (goalOnly := true) (maxRounds := 1) (roundBudget := 4000) (maxCtxNodes := 75000) (targetOnly := false)
+            if !tinyDefs.isEmpty then
+              unfoldDemandDefs tinyDefs (goalOnly := true) (maxRounds := 2) (roundBudget := 2500) (maxCtxNodes := 75000) (targetOnly := false)
             finishVrmlNorm lemmaNames extraStx (splitUsize := false)
             if (← getUnsolvedGoals).isEmpty then return true
             let _ ← reduceStructProjections (targetOnly := true) (cap := 800)
             if (← getUnsolvedGoals).isEmpty then return true
-            let _ ← reduceTryControlFlow (cap := 2000)
-            if (← getUnsolvedGoals).isEmpty then return true
+            if !hasControlFlowPre then
+              let _ ← reduceTryControlFlow (cap := 1500)
+              if (← getUnsolvedGoals).isEmpty then return true
             let _ ← normalizeImpFalse
             evalTactic (← `(tactic| try casesm* _ ∧ _))
             let _ ← fireExactHypMP
-            let _ ← normalizeImpFalse
+            let _ ← fireChooseSpecMP
             evalTactic (← `(tactic| try casesm* _ ∧ _))
             if (← getUnsolvedGoals).isEmpty then return true
-            let _ ← rewriteLocalFieldEqs (cap := 1000)
+            collapseInRangeEmods (allowOmega := false) (doReduceMod := false)
+            if (← getUnsolvedGoals).isEmpty then return true
+            let _ ← rewriteTargetWithLocalEqs (cap := 1000)
+            let _ ← reduceStructProjections (targetOnly := true) (cap := 800)
             if (← getUnsolvedGoals).isEmpty then return true
             for tac in #[
               ← `(tactic| all_goals vrml_abstract_close),
@@ -7868,30 +8902,45 @@ elab_rules : tactic
             if hasQuantOrChoose then
               if ← tryCloseAllBounded cap2 (← `(tactic| all_goals vrml_quant_saturate)) then
                 return true
-            -- Fuel-2 goal-only step for 2-level compositional wrappers
-            unfoldDemandDefs defNames (goalOnly := true) (maxRounds := 1) (roundBudget := 4000) (maxCtxNodes := 60000)
-            if (← getUnsolvedGoals).isEmpty then return true
-            if ← tryCloseAllBounded cap2 (← `(tactic| all_goals vrml_abstract_close)) then
-              return true
-            if ← tryCloseAllBounded cap2 (← `(tactic| all_goals grind)) then
-              return true
             return false)
           (fun _ => pure false)
         if stage2Ok && (← getUnsolvedGoals).isEmpty then
           return
         saved2.restore
     -- Stage 3: Full bounded demand-driven unfolding + fail-fast full ladder under
-    -- a fresh heartbeat baseline (never shrinking `ctx.maxHeartbeats`!).
+    -- a fresh heartbeat baseline.
+    let isHeavyStage3 ← do
+      match ← getGoals with
+      | g :: _ =>
+        let hCnt ← g.withContext do
+          let mut n := 0
+          for d in ← getLCtx do unless d.isImplementationDetail do n := n + 1
+          return n
+        pure (decide (hCnt ≥ 85))
+      | [] => pure false
     let heartbeats ← IO.getNumHeartbeats
     withTheReader Core.Context (fun ctx =>
-      { ctx with initHeartbeats := heartbeats, maxHeartbeats := max ctx.maxHeartbeats (200000 * 1000) }) do
+      { ctx with initHeartbeats := heartbeats,
+                 maxHeartbeats := max ctx.maxHeartbeats (200000 * 1000) }) do
       if hasLargeDef && !smallDefs.isEmpty then
         unfoldDemandDefs smallDefs (goalOnly := false) (maxRounds := 3) (roundBudget := max (rungBudget * 2) 8000) (maxCtxNodes := 60000)
-      unfoldDemandDefs defNames (goalOnly := false) (maxRounds := 6) (roundBudget := max (rungBudget * 2) 8000)
+      unfoldDemandDefs defNames (goalOnly := false) (maxRounds := if isHeavyStage3 then 4 else 6)
+        (roundBudget := if isHeavyStage3 then min (max (rungBudget * 2) 6000) 6000 else max (rungBudget * 2) 8000)
         (maxCtxNodes := if !hugeSet.isEmpty then 60000 else 90000)
         (skipLargeInUnivHyps := hugeSet)
       finishVrmlNorm lemmaNames extraStx (splitUsize := true)
       if (← getUnsolvedGoals).isEmpty then return
+      if !isHeavyStage3 && hasQuantOrChoose then
+        let tgtHasQuant3 ← do
+          match ← getGoals with
+          | g :: _ =>
+            g.withContext do
+              let t := (← instantiateMVars (← g.getType)).cleanupAnnotations
+              return (t.isForall && !t.isArrow) || t.isAppOf ``Exists || t.isAppOf ``Iff
+          | [] => pure false
+        if tgtHasQuant3 then
+          if ← tryCloseAllBounded (min rungBudget 3500) (← `(tactic| all_goals vrml_bounded_fin_quant)) then
+            return
       runLadderFailFast
 
 /-- `vrml_first | t₁ | t₂ | …` tries the alternatives in order; the first
@@ -7910,9 +8959,17 @@ open Lean Elab Tactic in
 @[tactic vrmlFirst] def evalVrmlFirst : Tactic := fun stx => do
   let alts := stx[1].getArgs.map (·[1])
   if alts.isEmpty then throwError "vrml_first: no alternatives"
-  -- Close vacuous `Err` early-return postconditions before spending recursive
+  -- Close vacuous `Err` early-return postconditions and zero-unfold `Seq.empty`
+  -- obligations (e.g. `s.len = 0 → s = Seq.empty`) before spending recursive
   -- spec unfolding rounds on `scan_pt_note_stream` / `find_unique_*`.
   if ← tryCloseVacuousErrReturn then return
+  let tgtHasEmpty ← do
+    match ← getGoals with
+    | g :: _ => g.withContext do
+      return (← instantiateMVars (← g.getType)).containsConst (· == ``Vermilion.Seq.empty)
+    | [] => pure false
+  if tgtHasEmpty then
+    if ← tryCloseAllBounded 35000 (← `(tactic| all_goals vrml_abstract_close)) then return
   -- Unwrap `(tacticSeq)` / `(paren (tacticSeq))` into `(prefixTacs, lastTac)` so
   -- duplicate post-unfold goal states (e.g. `iterate 2 (try rw ...)` == `iterate 1`
   -- == 0 unfolds) never re-run `vrml [...]` 2x–3x on identical failing goals!
@@ -7938,6 +8995,25 @@ open Lean Elab Tactic in
       | ``Lean.Parser.Tactic.paren =>
         if s.getNumArgs ≥ 2 then extractSeqTacs fuel s[1] else #[s]
       | _ => #[s]
+  -- Prefer plain zero-unfold alternatives first so VCs that close without
+  -- recursive spec unfolding finish immediately without burning `iterate 2`
+  -- heartbeats first.
+  let orderedAlts := alts
+  let (hypCntFirst, ctxBigFirst) ← do
+    match ← getGoals with
+    | g :: _ =>
+      let n ← g.withContext do
+        let mut n := 0
+        for d in ← getLCtx do unless d.isImplementationDetail do n := n + 1
+        return n
+      let big := decide ((← goalCtxSizeCapped g 6000) ≥ 6000)
+      pure (n, big)
+    | [] => pure (0, false)
+  let isHeavyFirst := hypCntFirst ≥ 85
+  let isMedFirst := hypCntFirst ≥ 85 && ctxBigFirst
+  let baseOpts ← getOptions
+  let curRung := baseOpts.get vermilion.rungBudget.name vermilion.rungBudget.defValue
+  let curSat := baseOpts.get vermilion.saturateBudget.name vermilion.saturateBudget.defValue
   let goalSig : TacticM (Option (Expr × Nat)) := do
     match ← getGoals with
     | g :: _ =>
@@ -7950,13 +9026,26 @@ open Lean Elab Tactic in
   -- recovery, so its failure is a real exception rather than a logged
   -- error plus an abort (which rolling back the state would silence). The
   -- last runs normally, so its error is the one reported.
-  for alt in alts.pop do
+  for alt in orderedAlts.pop do
     let saved ← Tactic.saveState
     let heartbeats ← IO.getNumHeartbeats
     let items := extractSeqTacs 6 alt
     let sigRef ← IO.mkRef (none : Option (Expr × Nat))
+    let altOpts :=
+      if isHeavyFirst && items.size ≥ 2 && seenSigs.size ≥ 2 then
+        (baseOpts.set vermilion.saturateBudget.name (min curSat 5000)).set
+          vermilion.rungBudget.name (min curRung 2000)
+      else if isMedFirst && items.size ≥ 2 && seenSigs.size ≥ 1 then
+        (baseOpts.set vermilion.saturateBudget.name (min curSat 25000)).set
+          vermilion.rungBudget.name (min curRung 3000)
+      else baseOpts
+    let altMaxHb : Option Nat :=
+      if isHeavyFirst && items.size ≥ 2 then some (45000 * 1000) else none
     let closed ← tryCatchRuntimeEx (withoutRecover do
-      withTheReader Core.Context (fun ctx => { ctx with initHeartbeats := heartbeats }) do
+      withTheReader Core.Context (fun ctx =>
+        { ctx with initHeartbeats := heartbeats,
+                   options := altOpts,
+                   maxHeartbeats := match altMaxHb with | some hb => min ctx.maxHeartbeats hb | none => ctx.maxHeartbeats }) do
         if items.size ≥ 2 then
           for pref in items.pop do
             evalTactic pref
@@ -7986,18 +9075,19 @@ open Lean Elab Tactic in
     if closed then return
     if let some sig ← sigRef.get then
       unless seenSigs.any (· == sig) do seenSigs := seenSigs.push sig
-  let lastAlt := alts.back!
+  let lastAlt := orderedAlts.back!
   let lastItems := extractSeqTacs 6 lastAlt
   let heartbeats ← IO.getNumHeartbeats
-  let opts ← getOptions
-  let curRung := opts.get vermilion.rungBudget.name vermilion.rungBudget.defValue
-  let curSat := opts.get vermilion.saturateBudget.name vermilion.saturateBudget.defValue
   let lastOpts :=
     if seenSigs.size ≥ 2 then
-      (opts.set vermilion.saturateBudget.name (min curSat 6000)).set
+      (baseOpts.set vermilion.saturateBudget.name (min curSat 5000)).set
         vermilion.rungBudget.name (min curRung 2000)
-    else opts
-  withTheReader Core.Context (fun ctx => { ctx with initHeartbeats := heartbeats, options := lastOpts }) do
+    else if isMedFirst && lastItems.size ≥ 2 && seenSigs.size ≥ 1 then
+      (baseOpts.set vermilion.saturateBudget.name (min curSat 30000)).set
+        vermilion.rungBudget.name (min curRung 3000)
+    else baseOpts
+  withTheReader Core.Context (fun ctx =>
+    { ctx with initHeartbeats := heartbeats, options := lastOpts }) do
     if lastItems.size ≥ 2 then
       for pref in lastItems.pop do
         evalTactic pref
