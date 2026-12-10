@@ -1,3 +1,5 @@
+import Std.Data.HashMap
+import Std.Data.HashSet
 import Vermilion.Ir.Vcgen
 import Vermilion.Ir.Print
 
@@ -156,19 +158,55 @@ def orderEvidenceObligations (input : Array EvidenceObligation) :
     remaining := (remaining.toList.eraseIdx index).toArray
   return ordered
 
+/-- Map each spec fn's qualified name to the qualified names of spec fns
+directly applied in its body. Used to prune each obligation's emitted
+`vrml [...]` unfold list to ONLY visible specs transitively reachable from
+the obligation's goal and hypotheses (preserving strict Verus visibility:
+traversal stops at hidden/opaque specs). -/
+private def buildSpecDeps (specFns : Array SpecFn) :
+    Std.HashMap String (Array String) :=
+  specFns.foldl (init := {}) fun acc sf =>
+    acc.insert sf.id.qualified sf.body.applies
+
+/-- Visible spec fns transitively reachable from an obligation's goal and
+hypotheses, traversing ONLY through spec fns that are visible in
+`obligation.unfolds`. -/
+private def reachableSpecs (specDeps : Std.HashMap String (Array String))
+    (obligation : Obligation) : Std.HashSet String := Id.run do
+  let visible : Std.HashSet String :=
+    obligation.unfolds.foldl (init := {}) fun acc (n, _) => acc.insert n
+  let mut seen : Std.HashSet String := {}
+  let mut frontier : Array String :=
+    obligation.hypotheses.foldl (init := obligation.goal.applies) fun acc h =>
+      acc ++ h.proposition.applies
+  while !frontier.isEmpty do
+    let q := frontier.back!
+    frontier := frontier.pop
+    if seen.contains q then continue
+    seen := seen.insert q
+    if visible.contains q then
+      if let some callees := specDeps[q]? then
+        for c in callees do
+          if !seen.contains c then
+            frontier := frontier.push c
+  return seen
+
 /-- One obligation block, delimited by machine-liftable markers. The
 obligation's own `unfolds` (spec-fn definitions visible at its program
-point) drive the machine attempt: non-recursive names go into the
+point, pruned to those transitively reachable from its goal and
+hypotheses) drive the machine attempt: non-recursive names go into the
 `vrml [names…]` simp list; recursive ones get bounded rewriting
 (`iterate N (try rw [f])` — a simp entry would loop), with N the reveal
 rounds, tried as a `vrml_first` over depths N, 0, 1 when the goal applies
 one of them (plain `vrml` otherwise). -/
 def renderObligation (recursiveNames : Array String)
+    (specDeps : Std.HashMap String (Array String))
     (obligation : Obligation) : String := Id.run do
+  let reachable := reachableSpecs specDeps obligation
   let unfolds := (obligation.unfolds.filter
-    fun (name, _) => !recursiveNames.contains name).map (·.1)
+    fun (name, _) => !recursiveNames.contains name && reachable.contains name).map (·.1)
   let bounded := obligation.unfolds.filter
-    fun (name, _) => recursiveNames.contains name
+    fun (name, _) => recursiveNames.contains name && reachable.contains name
   let leaf := obligation.leaf
   let name := obligation.qualifiedName
   let hash := obligation.statementHash
@@ -642,6 +680,7 @@ def renderSpecsSection (datatypes : Array DataView) (specFns : Array SpecFn) :
 units, empty for the classic per-file module (where the manifest-level
 `lean_file` already says it). -/
 def appendObligationBlocks (recursiveNames : Array String)
+    (specDeps : Std.HashMap String (Array String))
     (obligations : Array Obligation) (leanFile : String) (out : String) :
     String × Array ObligationRecord := Id.run do
   let mut out := out
@@ -654,7 +693,7 @@ def appendObligationBlocks (recursiveNames : Array String)
       let obligation := obligations[index]
       if obligation.function.qualified != currentNamespace then
         break
-      let rendered := renderObligation recursiveNames obligation
+      let rendered := renderObligation recursiveNames specDeps obligation
       let startLine := countLines out + 1
       let endLine := startLine + countLines rendered - 1
       records := records.push {
@@ -721,8 +760,9 @@ def renderModule (datatypes : Array DataView) (specFns : Array SpecFn)
   out := withEvidence
   records := records ++ evidenceRecords
   let recursiveNames := (specFns.filter (·.isRecursive)).map (·.id.qualified)
+  let specDeps := buildSpecDeps specFns
   let (withBlocks, blockRecords) :=
-    appendObligationBlocks recursiveNames obligations "" out
+    appendObligationBlocks recursiveNames specDeps obligations "" out
   out := withBlocks
   records := records ++ blockRecords
   unless evidenceObligations.isEmpty do
@@ -825,6 +865,7 @@ def renderUnitModules (specFns : Array SpecFn) (stem : String)
     (unitDir : System.FilePath) (obligations : Array Obligation) :
     Array UnitModule := Id.run do
   let recursiveNames := (specFns.filter (·.isRecursive)).map (·.id.qualified)
+  let specDeps := buildSpecDeps specFns
   -- Group the (function-contiguous) obligations by function.
   let mut groups : Array (String × Array Obligation) := #[]
   for obligation in obligations do
@@ -861,7 +902,7 @@ def renderUnitModules (specFns : Array SpecFn) (stem : String)
       obligation.unfolds.any fun (name, _) => recursiveNames.contains name
     let header := renderHeader imports bounded
     let (source, records) :=
-      appendObligationBlocks recursiveNames group leanFile header
+      appendObligationBlocks recursiveNames specDeps group leanFile header
     units := units.push { function, segment, source, records }
   return units
 

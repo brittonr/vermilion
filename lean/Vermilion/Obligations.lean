@@ -160,17 +160,10 @@ macro "vrml_norm" : tactic =>
       Int.reducePow, Nat.reducePow] at *); try vrml_usize_facts))
 
 /-- `vrml_norm` extended with extra simp arguments (the revealed spec-fn
-definitions and broadcast hints of `vrml [ids]`). Both entry points share
-this one normalization list, so an obligation's goal shape no longer
-depends on whether its file defines a spec fn (issue #8). -/
+definitions and broadcast hints of `vrml [ids]`). Implemented below via
+demand-driven selective unfolding so obligations only unfold spec-fn
+definitions that actually appear in the current goal / hypotheses. -/
 syntax "vrml_norm" "[" Lean.Parser.Tactic.simpLemma,* "]" : tactic
-macro_rules
-  | `(tactic| vrml_norm [$ids,*]) =>
-    `(tactic|
-      ((try vrml_reduce_dite_pre);
-       (try simp only [Vermilion.inUnsignedRange, Vermilion.inSignedRange,
-        Vermilion.natClip, Vermilion.sclip, Vermilion.iteP,
-        Int.reducePow, Nat.reducePow, $ids,*] at *); try vrml_usize_facts))
 
 /-- Linear side-condition solver used by the collection simp rung. Unfold
 cardinality models only after plain `omega` fails, keeping main expressions
@@ -5538,6 +5531,187 @@ elab_rules : tactic
       ((try simp only [Vermilion.inUnsignedRange, Vermilion.inSignedRange] at *);
        first | omega | (simp_all [Vermilion.inUnsignedRange, Vermilion.inSignedRange, Vermilion.iteP]; split_ifs <;> omega))))
 
+open Lean Meta Elab Tactic in
+/-- Partition `vrml_norm [...]` / `vrml [...]` simp arguments into:
+- `defNames`: non-recursive user spec-fn `def`s eligible for demand-driven unfolding;
+- `lemmaNames`: theorem/axiom rewrite hints (e.g. vstd broadcast lemmas);
+- `extraStx`: any non-plain `simpLemma` syntax (e.g. `← h`, local fvars). -/
+private def partitionVrmlSimpArgs (args : Array (TSyntax `Lean.Parser.Tactic.simpLemma)) :
+    TacticM (Array Name × Array Name × Array (TSyntax `Lean.Parser.Tactic.simpLemma)) := do
+  let env ← getEnv
+  let mut defNames : Array Name := #[]
+  let mut lemmaNames : Array Name := #[]
+  let mut extraStx : Array (TSyntax `Lean.Parser.Tactic.simpLemma) := #[]
+  for stx in args do
+    let raw := stx.raw
+    if raw.getNumArgs == 3 && raw[0].isNone && raw[1].isNone && raw[2].isIdent then
+      let resolved? ← try some <$> resolveGlobalConstNoOverload raw[2] catch _ => pure none
+      match resolved? with
+      | some nm =>
+        match env.find? nm with
+        | some (.defnInfo _) => defNames := defNames.push nm
+        | _ => lemmaNames := lemmaNames.push nm
+      | none => extraStx := extraStx.push stx
+    else
+      extraStx := extraStx.push stx
+  return (defNames, lemmaNames, extraStx)
+
+open Lean Meta Elab Tactic in
+/-- Bounded AST node count of a definition's value in `env` (capped at `limit`).
+Used to distinguish small/medium specs from multi-level monolithic specs
+(such as 4-level page-table walks or full ELF/layout invariants) so shallow
+demand-driven stages can keep monolithic specs folded when they are treated
+abstractly. -/
+private def defBodySizeBounded (env : Environment) (nm : Name) (limit : Nat := 256) : Nat :=
+  match env.find? nm with
+  | some info =>
+    match info.value? with
+    | some val => Id.run do
+      let mut stack : Array Expr := #[val]
+      let mut count : Nat := 0
+      while !stack.isEmpty && count < limit do
+        let e := stack.back!
+        stack := stack.pop
+        count := count + 1
+        match e with
+        | .app f a => stack := (stack.push f).push a
+        | .lam _ t b _ | .forallE _ t b _ => stack := (stack.push t).push b
+        | .letE _ t v b _ => stack := ((stack.push t).push v).push b
+        | .mdata _ b | .proj _ _ b => stack := stack.push b
+        | _ => pure ()
+      return count
+    | none => 0
+  | none => 0
+
+open Lean Meta Elab Tactic in
+/-- Demand-driven selective unfolding of `defNames`: each round inspects ONLY
+the constants currently present in the goal (and, when `goalOnly := false`,
+non-implementation-detail hypotheses), builds a minimal `SimpTheorems` over
+only those active defs, and simplifies ONLY the target/hypotheses that
+actually reference an active def. Bounded to `maxRounds` iterations and a
+per-round heartbeat cap (`roundBudget` × 1000) so no single unfolding step
+can hang on exponential spec expansion. Purely kernel-checked; zero new
+axioms; strictly respects Verus visibility (never unfolds anything outside
+`defNames`). -/
+private def unfoldDemandDefs (defNames : Array Name) (goalOnly : Bool)
+    (maxRounds : Nat := 6) (roundBudget : Nat := 8000) : TacticM Unit := do
+  if defNames.isEmpty then return
+  let defSet : Std.HashSet Name := defNames.foldl (init := {}) fun s n => s.insert n
+  for _round in List.range maxRounds do
+    if (← getUnsolvedGoals).isEmpty then return
+    let g ← getMainGoal
+    let (activeDefs, simplifyTarget, fvarIdsToSimp) ← g.withContext do
+      let tgt := (← instantiateMVars (← g.getType)).cleanupAnnotations
+      let mut active : Std.HashSet Name := {}
+      let mut tgtHasDef := false
+      for c in tgt.getUsedConstants do
+        if defSet.contains c then
+          active := active.insert c
+          tgtHasDef := true
+      let mut hypInfo : Array (FVarId × Array Name) := #[]
+      for decl in ← getLCtx do
+        if decl.isImplementationDetail then continue
+        let ty := (← instantiateMVars decl.type).cleanupAnnotations
+        let mut matching : Array Name := #[]
+        for c in ty.getUsedConstants do
+          if defSet.contains c then
+            matching := matching.push c
+            if !goalOnly then
+              active := active.insert c
+        if !matching.isEmpty then
+          hypInfo := hypInfo.push (decl.fvarId, matching)
+      if active.isEmpty then
+        return (#[], false, #[])
+      let mut toSimp : Array FVarId := #[]
+      for (fid, matching) in hypInfo do
+        if matching.any (active.contains ·) then
+          toSimp := toSimp.push fid
+      let activeArr := defNames.filter (active.contains ·)
+      return (activeArr, tgtHasDef, toSimp)
+    if activeDefs.isEmpty then
+      break
+    let savedRound ← Tactic.saveState
+    let hb ← IO.getNumHeartbeats
+    let roundRes ← tryCatchRuntimeEx (withoutRecover do
+      withTheReader Core.Context (fun ctx =>
+        { ctx with initHeartbeats := hb, maxHeartbeats := roundBudget * 1000 }) do
+        let ctx ← g.withContext do
+          let mut st : SimpTheorems := {}
+          for nm in activeDefs do
+            st ← st.addDeclToUnfold nm
+          Simp.mkContext { failIfUnchanged := false } #[st]
+        match (← simpGoal g ctx (simplifyTarget := simplifyTarget)
+            (fvarIdsToSimp := fvarIdsToSimp)).1 with
+        | none => return some none
+        | some (_, g') => return some (some g'))
+      (fun _ => do savedRound.restore; return none)
+    match roundRes with
+    | none =>
+      -- Round hit heartbeat cap; stop unfolding with the cleanly unfolded state so far.
+      break
+    | some none =>
+      replaceMainGoal []
+      return
+    | some (some g') =>
+      if g' == g then
+        break
+      replaceMainGoal [g']
+
+open Lean Meta Elab Tactic in
+/-- Apply any broadcast lemma hints, non-plain simp arguments, prelude range/clip
+normalization, and symbolic `usize` splitting after demand-driven spec unfolding. -/
+private def finishVrmlNorm (lemmaNames : Array Name)
+    (extraStx : Array (TSyntax `Lean.Parser.Tactic.simpLemma)) : TacticM Unit := do
+  if (← getUnsolvedGoals).isEmpty then return
+  if !lemmaNames.isEmpty then
+    let g ← getMainGoal
+    let (ctx, toSimp) ← g.withContext do
+      let mut st : SimpTheorems := {}
+      for nm in lemmaNames do
+        st ← st.addConst nm
+      let mut fids : Array FVarId := #[]
+      for decl in ← getLCtx do
+        unless decl.isImplementationDetail do
+          fids := fids.push decl.fvarId
+      return (← Simp.mkContext { failIfUnchanged := false } #[st], fids)
+    match (← simpGoal g ctx (simplifyTarget := true) (fvarIdsToSimp := toSimp)).1 with
+    | none => replaceMainGoal []; return
+    | some (_, g') => replaceMainGoal [g']
+  if !extraStx.isEmpty then
+    evalTactic (← `(tactic| try simp only [$extraStx,*] at *))
+  if (← getUnsolvedGoals).isEmpty then return
+  evalTactic (← `(tactic|
+    ((try simp only [Vermilion.inUnsignedRange, Vermilion.inSignedRange,
+      Vermilion.natClip, Vermilion.sclip, Vermilion.iteP,
+      Int.reducePow, Nat.reducePow] at *); try vrml_usize_facts)))
+
+open Lean Meta Elab Tactic in
+elab_rules : tactic
+  | `(tactic| vrml_norm [$ids,*]) => do
+    if (← getUnsolvedGoals).isEmpty then return
+    evalTactic (← `(tactic| try vrml_reduce_dite_pre))
+    if (← getUnsolvedGoals).isEmpty then return
+    let (defNames, lemmaNames, extraStx) ← partitionVrmlSimpArgs ids.getElems
+    unfoldDemandDefs defNames (goalOnly := false) (maxRounds := 8)
+    finishVrmlNorm lemmaNames extraStx
+
+open Lean Meta Elab Tactic in
+/-- Try closing all remaining goals with a single tactic under a bounded
+heartbeat budget, rolling back state on failure or resource exhaustion. -/
+private def tryCloseAllBounded (cap : Nat) (tac : Syntax.Tactic) : TacticM Bool := do
+  let saved ← Tactic.saveState
+  let heartbeats ← IO.getNumHeartbeats
+  let attempt : TacticM Bool := withoutRecover do
+    withTheReader Core.Context (fun ctx =>
+      { ctx with initHeartbeats := heartbeats, maxHeartbeats := cap * 1000 }) do
+      evalTactic tac
+      unless (← getUnsolvedGoals).isEmpty do
+        throwError "tryCloseAllBounded: goals remain"
+    pure true
+  tryCatchRuntimeEx attempt fun _ => do
+    saved.restore
+    pure false
+
 /-- Default automation hook: normalize, then climb the ladder on every
 remaining goal. -/
 macro "vrml" : tactic =>
@@ -5546,9 +5720,129 @@ macro "vrml" : tactic =>
 /-- `vrml [f, g, …]` additionally unfolds the listed definitions during
 normalization — the per-obligation visibility hook of the no-fuel
 spec-function design (a revealed function's name is listed; a hidden one
-is not). -/
-macro "vrml" "[" ids:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
-  `(tactic| (vrml_norm [$ids,*]; all_goals vrml_ladder))
+is not). Uses 3-stage demand-driven escalation:
+  0. Zero-unfold fast path (prelude only + cheap `omega`/`grind`),
+  1. Goal-demand selective unfolding (only specs appearing in the goal,
+     when hypotheses contain other unrelated specs),
+  2. Full demand-driven unfolding + full `vrml_ladder` under a fresh
+     heartbeat baseline. -/
+syntax "vrml" "[" Lean.Parser.Tactic.simpLemma,* "]" : tactic
+open Lean Meta Elab Tactic in
+elab_rules : tactic
+  | `(tactic| vrml [$ids,*]) => do
+    if (← getUnsolvedGoals).isEmpty then return
+    let (defNames, lemmaNames, extraStx) ← partitionVrmlSimpArgs ids.getElems
+    let env ← getEnv
+    let smallThreshold : Nat := 200
+    let smallDefs := defNames.filter fun nm => defBodySizeBounded env nm (smallThreshold + 1) ≤ smallThreshold
+    let (hasAnyDef, hasLargeDef, hasLargeGoalDef) ← (← getMainGoal).withContext do
+      let defSet : Std.HashSet Name := defNames.foldl (init := {}) fun s n => s.insert n
+      if defSet.isEmpty then return (false, false, false)
+      let smallSet : Std.HashSet Name := smallDefs.foldl (init := {}) fun s n => s.insert n
+      let tgt := (← instantiateMVars (← (← getMainGoal).getType)).cleanupAnnotations
+      let mut anyDef := false
+      let mut largeAny := false
+      let mut largeGoal := false
+      for c in tgt.getUsedConstants do
+        if defSet.contains c then
+          anyDef := true
+          if !smallSet.contains c then
+            largeAny := true
+            largeGoal := true
+      for decl in ← getLCtx do
+        if decl.isImplementationDetail then continue
+        let ty := (← instantiateMVars decl.type).cleanupAnnotations
+        for c in ty.getUsedConstants do
+          if defSet.contains c then
+            anyDef := true
+            if !smallSet.contains c then
+              largeAny := true
+      return (anyDef, largeAny, largeGoal)
+    let opts ← getOptions
+    let rungBudget := opts.get vermilion.rungBudget.name vermilion.rungBudget.defValue
+    if hasAnyDef then
+      -- Stage 0 (Fuel 0): Zero-unfold fast path (prelude only + ultra-cheap closers).
+      let saved0 ← Tactic.saveState
+      let stage0Ok ← do
+        let cap0 := min rungBudget 1200
+        let heartbeats ← IO.getNumHeartbeats
+        tryCatchRuntimeEx (withoutRecover do
+          withTheReader Core.Context (fun ctx =>
+            { ctx with initHeartbeats := heartbeats, maxHeartbeats := cap0 * 1000 }) do
+            evalTactic (← `(tactic| vrml_norm))
+            if (← getUnsolvedGoals).isEmpty then return true
+            if ← tryCloseAllBounded cap0 (← `(tactic| all_goals (first | vrml_fast_omega | omega))) then
+              return true
+            if ← tryCloseAllBounded cap0 (← `(tactic| all_goals grind)) then
+              return true
+            return false)
+          (fun _ => pure false)
+      if stage0Ok && (← getUnsolvedGoals).isEmpty then
+        return
+      saved0.restore
+      -- Stage 1 (Small-spec demand unfolding): ONLY when a large/monolithic spec
+      -- is present, unfold small/medium specs (≤ 200 AST nodes) while keeping
+      -- monolithic specs (e.g. 4-level page-table walks) folded.
+      if hasLargeDef && !smallDefs.isEmpty then
+        let saved1 ← Tactic.saveState
+        let cap1 := min rungBudget 1500
+        let stage1Ok ← tryCatchRuntimeEx (withoutRecover do
+          let heartbeats ← IO.getNumHeartbeats
+          withTheReader Core.Context (fun ctx =>
+            { ctx with initHeartbeats := heartbeats, maxHeartbeats := (cap1 * 4) * 1000 }) do
+            evalTactic (← `(tactic| try vrml_reduce_dite_pre))
+            unfoldDemandDefs smallDefs (goalOnly := false) (maxRounds := 2) (roundBudget := 4000)
+            finishVrmlNorm lemmaNames extraStx
+            if (← getUnsolvedGoals).isEmpty then return true
+            for tac in #[
+              ← `(tactic| all_goals grind),
+              ← `(tactic| all_goals (first | vrml_fast_omega | omega)),
+              ← `(tactic| all_goals simp_all),
+              ← `(tactic| all_goals vrml_simp_disch_omega),
+              ← `(tactic| all_goals vrml_datatype_cases)
+            ] do
+              if ← tryCloseAllBounded cap1 tac then
+                return true
+            return false)
+          (fun _ => pure false)
+        if stage1Ok && (← getUnsolvedGoals).isEmpty then
+          return
+        saved1.restore
+      -- Stage 2 (Fuel-1 goal-only unfolding): ONLY when the goal mentions a large
+      -- spec, unfold goal specs by 1 single step (matching Verus fuel=1 so
+      -- compositional callee `ensures` remain folded and matchable).
+      if hasLargeGoalDef then
+        let saved2 ← Tactic.saveState
+        let cap2 := min rungBudget 2000
+        let stage2Ok ← tryCatchRuntimeEx (withoutRecover do
+          let heartbeats ← IO.getNumHeartbeats
+          withTheReader Core.Context (fun ctx =>
+            { ctx with initHeartbeats := heartbeats, maxHeartbeats := (cap2 * 4) * 1000 }) do
+            evalTactic (← `(tactic| try vrml_reduce_dite_pre))
+            unfoldDemandDefs defNames (goalOnly := true) (maxRounds := 1) (roundBudget := 4000)
+            finishVrmlNorm lemmaNames extraStx
+            if (← getUnsolvedGoals).isEmpty then return true
+            for tac in #[
+              ← `(tactic| all_goals grind),
+              ← `(tactic| all_goals (first | vrml_fast_omega | omega)),
+              ← `(tactic| all_goals simp_all),
+              ← `(tactic| all_goals vrml_datatype_cases)
+            ] do
+              if ← tryCloseAllBounded cap2 tac then
+                return true
+            return false)
+          (fun _ => pure false)
+        if stage2Ok && (← getUnsolvedGoals).isEmpty then
+          return
+        saved2.restore
+    -- Stage 3: Full bounded demand-driven unfolding + full ladder under a fresh
+    -- heartbeat baseline so Stages 0-2 can never starve Stage 3.
+    let heartbeats ← IO.getNumHeartbeats
+    withTheReader Core.Context (fun ctx => { ctx with initHeartbeats := heartbeats }) do
+      evalTactic (← `(tactic| try vrml_reduce_dite_pre))
+      unfoldDemandDefs defNames (goalOnly := false) (maxRounds := 6) (roundBudget := max (rungBudget * 2) 8000)
+      finishVrmlNorm lemmaNames extraStx
+      evalTactic (← `(tactic| all_goals vrml_ladder))
 
 /-- `vrml_first | t₁ | t₂ | …` tries the alternatives in order; the first
 that closes the goal wins. Unlike core `first`, each alternative runs
