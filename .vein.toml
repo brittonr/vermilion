@@ -1,0 +1,11 @@
+# Vein configuration for Vermilion (Rust backend + Lean 4 IR/tactics/Vstd).
+# Excludes upstream vendored case-study clones and build/cache trees by default;
+# pass `--exclude` overrides or target `case-studies/...` directly to audit them.
+exclude = [
+  "case-studies/**/upstream/**",
+  "case-studies/**/generated/**",
+  "examples/**/generated/**",
+  ".verus-checkout/**",
+  ".vermilion/**",
+  ".lake/**",
+]

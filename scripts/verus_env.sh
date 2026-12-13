@@ -20,4 +20,4 @@ fi
 export VERUS_ROOT="$verus_source/target-verus/release"
 export VERUS_Z3_PATH="$verus_source/z3"
 export DYLD_LIBRARY_PATH="$rust_sysroot/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
-export LD_LIBRARY_PATH="$rust_sysroot/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$rust_sysroot/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}${NIX_LD_LIBRARY_PATH:+:$NIX_LD_LIBRARY_PATH}"

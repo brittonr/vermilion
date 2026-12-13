@@ -39,11 +39,13 @@ else
   fi
   repository="$home"
   source "$home/scripts/verus_env.sh"
-  vermilion_direct="$home/crates/vermilion_direct/target/release/vermilion_direct"
+  direct_target="${CARGO_TARGET_DIR:-$home/crates/vermilion_direct/target}"
+  backend_target="${CARGO_TARGET_DIR:-$home/target}"
+  vermilion_direct="$direct_target/release/vermilion_direct"
   vrml_gen="$home/.lake/build/bin/vrml_gen"
-  vrml_check="$home/target/debug/vrml_check"
-  vrml_sync="$home/target/debug/vrml_sync"
-  vrml_watch="$home/target/debug/vrml_watch"
+  vrml_check="$backend_target/debug/vrml_check"
+  vrml_sync="$backend_target/debug/vrml_sync"
+  vrml_watch="$backend_target/debug/vrml_watch"
 
   # Even no-op cargo builds cost ~a second each; skip them when the binaries
   # are newer than every Rust source.
